@@ -57,3 +57,6 @@ test-results/
 # Local documentation output
 /packages/docs/.mintlify/
 /packages/docs/site/
+
+# operator pause written by Manga Tools
+ops/.farm-paused

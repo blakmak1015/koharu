@@ -92,6 +92,7 @@ function Relaunch($why) {
   # relaunch that slipped between the loop's check and this point started the
   # half-written install and died with "Could not find the webview runtime".
   if (Test-Path $pauseMarker) { Note "skipped relaunch ($why): build in progress"; return }
+  if (Test-Path $farmPause) { Note "skipped relaunch ($why): farm paused"; return }
   Note "relaunching: $why"
   try { & $restart *>> $log } catch { Note ("relaunch error: " + $_.Exception.Message) }
 }
@@ -132,6 +133,10 @@ function CleanProjects() {
 # that window relaunches the OLD binary and locks the file the linker is about
 # to write. ops/build.ps1 drops this marker for the duration; nothing else does.
 $pauseMarker = Join-Path $PSScriptRoot '.keepalive-pause'
+# The operator's own pause (Manga Tools "pause" button). A separate file because
+# build.ps1 deletes the marker above when a build ends.
+$farmPause = Join-Path $PSScriptRoot '.farm-paused'
+$pauseLogged = $false
 
 Note "keepalive started (pid $PID); projects=$projectDir"
 if (-not (Test-Path $restart)) { Note "restart-server.ps1 not found next to this script"; return }
@@ -144,6 +149,12 @@ while ($true) {
     Start-Sleep -Seconds 30
     continue
   }
+  if (Test-Path $farmPause) {
+    if (-not $pauseLogged) { Note 'paused by the operator (ops\.farm-paused): not relaunching'; $pauseLogged = $true }
+    Start-Sleep -Seconds 60
+    continue
+  }
+  if ($pauseLogged) { Note 'operator pause lifted'; $pauseLogged = $false }
   if (-not (Running)) {
     Relaunch 'process absent'
     $unhealthy = 0
