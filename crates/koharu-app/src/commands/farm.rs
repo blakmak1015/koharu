@@ -139,6 +139,28 @@ pub(crate) async fn farm_log(message: String) -> std::result::Result<(), Error> 
     Ok(())
 }
 
+/// Idle shutdown: drop the marker ops/keepalive.ps1 waits on, then quit.
+///
+/// Only the farm instance gets `KOHARU_IDLE_MARKER` (ops/restart-server.ps1),
+/// so an interactive koharu answers false and keeps running. The marker holds
+/// `since` - taken before the claim that found the queue empty - so the
+/// keepalive's wake poll cannot miss a wake that landed in between.
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn farm_idle_exit(
+    since: f64,
+    handle: tauri::AppHandle<tauri_runtime_cef::CefRuntime>,
+) -> std::result::Result<bool, Error> {
+    let Some(marker) = std::env::var_os("KOHARU_IDLE_MARKER") else {
+        return Ok(false);
+    };
+    std::fs::write(&marker, format!("{}", since as u64))
+        .context("writing the idle marker")?;
+    tracing::info!(target: "koharu_farm", "idle shutdown: marker written, exiting");
+    handle.exit(0);
+    Ok(true)
+}
+
 /// One translated speech bubble, as the published reader needs it.
 #[derive(Debug, Serialize, Type)]
 #[serde(rename_all = "camelCase")]

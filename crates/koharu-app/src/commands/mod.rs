@@ -116,6 +116,7 @@ pub fn bindings() -> tauri_specta::Builder<tauri_runtime_cef::CefRuntime> {
             farm::farm_upload_project,
             farm::farm_put_document,
             farm::farm_wait_wake,
+            farm::farm_idle_exit,
             farm::farm_get_agent_credentials,
             farm::farm_set_agent_credentials,
             farm::farm_clear_agent_credentials,

@@ -69,6 +69,8 @@ export const defaultAgentSettings: AgentSettings = {
 // Provider down or a lost claim race; an empty queue waits for a wake instead.
 const IDLE_WAIT_MS = 15_000
 const ERROR_WAIT_MS = 30_000
+/** Farm instance quits after this long with an empty queue (owner, 2026-12-04). */
+const IDLE_EXIT_MS = 10 * 60_000
 const HEARTBEAT_MS = 30_000
 // A stage can legitimately take minutes; this bounds silence, not work.
 const STALL_TIMEOUT_MS = 600_000
@@ -616,12 +618,22 @@ async function loop(signal: AbortSignal): Promise<void> {
       const processed = await processOneJob()
       if (processed !== true) {
         publish({ status: 'cooldown' })
-        if (processed.wakeSince === undefined) await delay(processed.ms)
-        else if (
-          (await waitForWake(processed.ms, processed.wakeSince, () => signal.aborted, log)) === 'wake'
-        ) {
-          log('woken: the website queued work')
+        if (processed.wakeSince === undefined) {
+          await delay(processed.ms)
+          continue
         }
+        const since = processed.wakeSince
+        const stopped = () => signal.aborted
+        // Farm instance: no work for IDLE_EXIT_MS -> quit; ops/keepalive.ps1 waits
+        // for the wake and relaunches. An interactive koharu answers false and
+        // keeps waiting out the rest of the safety window.
+        let woke = (await waitForWake(IDLE_EXIT_MS, since, stopped, log)) === 'wake'
+        if (!woke && !signal.aborted) {
+          if (await commands.farmIdleExit(since)) return
+          woke =
+            (await waitForWake(processed.ms - IDLE_EXIT_MS, since, stopped, log)) === 'wake'
+        }
+        if (woke) log('woken: the website queued work')
         continue
       }
       sinceRecycle += 1

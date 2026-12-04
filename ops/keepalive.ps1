@@ -137,6 +137,24 @@ $pauseMarker = Join-Path $PSScriptRoot '.keepalive-pause'
 # build.ps1 deletes the marker above when a build ends.
 $farmPause = Join-Path $PSScriptRoot '.farm-paused'
 $pauseLogged = $false
+# koharu quit itself after 10 idle minutes and left this marker (its content is
+# the ms timestamp to wait for wakes after). Relaunch on the website's wake, or
+# after $IdleSafetyMinutes in case a wake was missed.
+$farmIdle = Join-Path $PSScriptRoot '.farm-idle'
+$IdleSafetyMinutes = 60
+$wakeUrl = 'http://127.0.0.1:4100/__agent-wake/wait?kind=translation&since='
+$idleLogged = $false
+
+# True when the website woke the farm; returns after one gateway poll (<= ~4 min).
+function WokenSince($since) {
+  try {
+    $r = Invoke-WebRequest ($wakeUrl + $since) -UseBasicParsing -TimeoutSec 300
+    return ($r.StatusCode -eq 200)
+  } catch {
+    Start-Sleep -Seconds 60  # gateway down: retry a minute later
+    return $false
+  }
+}
 
 Note "keepalive started (pid $PID); projects=$projectDir"
 if (-not (Test-Path $restart)) { Note "restart-server.ps1 not found next to this script"; return }
@@ -154,7 +172,33 @@ while ($true) {
     Start-Sleep -Seconds 60
     continue
   }
-  if ($pauseLogged) { Note 'operator pause lifted'; $pauseLogged = $false }
+  if ($pauseLogged) {
+    # Resume means "run now", even if koharu had gone idle before the pause.
+    Note 'operator pause lifted'; $pauseLogged = $false
+    Remove-Item $farmIdle -ErrorAction SilentlyContinue
+  }
+  if (Test-Path $farmIdle) {
+    if (-not $idleLogged) { Note 'koharu idle-exited: waiting for the website wake'; $idleLogged = $true }
+    $idleItem = Get-Item $farmIdle
+    $since = 0
+    if (-not [long]::TryParse("$(Get-Content $farmIdle -Raw)".Trim(), [ref]$since)) {
+      $since = [DateTimeOffset]::new($idleItem.LastWriteTimeUtc).ToUnixTimeMilliseconds()
+    }
+    $why = $null
+    if (WokenSince $since) { $why = 'woken: the website queued work' }
+    elseif (((Get-Date) - $idleItem.LastWriteTime).TotalMinutes -ge $IdleSafetyMinutes) {
+      $why = "idle $IdleSafetyMinutes minutes: checking the queue"
+    }
+    # Re-checked: the operator may have paused or resumed during the poll.
+    if ($why -and (Test-Path $farmIdle) -and -not (Test-Path $farmPause)) {
+      Remove-Item $farmIdle -ErrorAction SilentlyContinue
+      $idleLogged = $false
+      Relaunch $why
+      $unhealthy = 0
+      Start-Sleep -Seconds 150
+    }
+    continue
+  }
   if (-not (Running)) {
     Relaunch 'process absent'
     $unhealthy = 0

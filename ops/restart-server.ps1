@@ -64,9 +64,14 @@ Start-Sleep -Seconds 1
 $env:KOHARU_INSTANCE_ID   = "server"
 $env:KOHARU_TRAY_START    = "1"
 $env:KOHARU_CONTROL_PORT  = "$Port"
+# Where koharu drops its idle-shutdown marker (ops/keepalive.ps1 waits on it).
+$idleMarker = Join-Path $PSScriptRoot '.farm-idle'
+Remove-Item $idleMarker -ErrorAction SilentlyContinue
+$env:KOHARU_IDLE_MARKER   = $idleMarker
 Start-Process $Exe -WindowStyle Minimized
 $env:KOHARU_TRAY_START   = $null
 $env:KOHARU_CONTROL_PORT = $null
+$env:KOHARU_IDLE_MARKER  = $null
 
 # Wait for the pipeline, not just the socket: pinning the model before the
 # pipeline has read its configuration races that first read.

@@ -157,6 +157,15 @@ export const commands = {
 	 *  a gateway that accepts the connection and then never answers.
 	 */
 	farmWaitWake: (url: string) => __TAURI_INVOKE<number>("farm_wait_wake", { url }),
+	/**
+	 *  Idle shutdown: drop the marker ops/keepalive.ps1 waits on, then quit.
+	 * 
+	 *  Only the farm instance gets `KOHARU_IDLE_MARKER` (ops/restart-server.ps1),
+	 *  so an interactive koharu answers false and keeps running. The marker holds
+	 *  `since` - taken before the claim that found the queue empty - so the
+	 *  keepalive's wake poll cannot miss a wake that landed in between.
+	 */
+	farmIdleExit: (since: number) => __TAURI_INVOKE<boolean>("farm_idle_exit", { since }),
 	/**  Read this instance's agent credentials. */
 	farmGetAgentCredentials: () => __TAURI_INVOKE<AgentCredentials>("farm_get_agent_credentials"),
 	/**
