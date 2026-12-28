@@ -31,6 +31,7 @@ HEARTBEAT_SECONDS = 30  # the site takes the chapter back after 3 minutes of sil
 TRIES = 6
 WAIT = 180  # seconds without an answer before a request is sent again
 PAGE_WAIT = 20  # the same for one page image, which normally takes a second or two
+READERS = {'zh': ['paddle']}  # the usual text reader misreads Chinese
 TRANSFERS = 6  # pages downloaded at once, and as many uploaded, while koharu works on others
 SPACING = 0.12  # seconds between requests: the site refuses a key after 600 a minute
 # the site answers 400 to these too, though the same request works a moment later
@@ -100,9 +101,9 @@ class Site:
 class Koharu:
     """The running `colab_ocr`: folders go in on stdin, `@@` lines come back; the rest is its log."""
 
-    def __init__(self, binary):
+    def __init__(self, command):
         self.process = subprocess.Popen(
-            [binary], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding='utf-8')
+            command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding='utf-8')
         self.answer()
 
     def answer(self):
@@ -242,10 +243,10 @@ class Lanes:
     out the same however many run. Starts with one, adds one while the GPU and the machine have room for
     it, and goes back when one runs out of memory or the pages come out slower than before."""
 
-    def __init__(self, binary):
-        self.binary = binary
+    def __init__(self, command):
+        self.command = command
         self.lock = threading.Lock()
-        self.running = [Koharu(binary)]
+        self.running = [Koharu(command)]
         self.read = {self.running[0]: 0}  # pages by each copy
         self.most = MOST_LANES
         self.opening = False
@@ -294,7 +295,7 @@ class Lanes:
     def open(self):
         """One more copy, None when it does not start."""
         try:
-            koharu = Koharu(self.binary)
+            koharu = Koharu(self.command)
         except SystemExit:
             koharu = None
         with self.lock:
@@ -472,8 +473,10 @@ def give_back(site, job_id, message):
 def main(binary, limit=None):
     site = Site(os.environ['MANGATH_AGENT_KEY'].strip())
     print('กำลังเปิด koharu (ครั้งแรกของวันจะโหลดโมเดลก่อน)')
-    lanes = Lanes(binary)
-    chapters = failures = 0
+    opening = time.time()
+    lanes = Lanes([binary])
+    working = time.time()
+    chapters = failures = pages = 0
     try:
         while limit is None or chapters < limit:
             try:
@@ -495,6 +498,10 @@ def main(binary, limit=None):
             started = time.time()
             print(f"งาน {job_id[:8]}: {len(claim['pages'])} หน้า")
             try:
+                command = [binary, *READERS.get(claim['job']['sourceLanguage'], [])]
+                if command != lanes.command:  # cheap: a copy loads its models with its first page
+                    lanes.close()
+                    lanes = Lanes(command)
                 boxes = run_chapter(site, lanes, claim)
             except KeyboardInterrupt:
                 give_back(site, job_id, 'timed out: Colab was stopped by its owner')
@@ -511,14 +518,20 @@ def main(binary, limit=None):
                 continue
             failures = 0
             chapters += 1
+            pages += len(claim['pages'])
             print(f'  ส่งแล้ว {boxes} กล่อง ใน {time.time() - started:.0f} วินาที รอ Audit แปล')
     except KeyboardInterrupt:
-        raise SystemExit('\nหยุดตามที่กด') from None
+        print('\nหยุดตามที่กด')
+        # the notebook leaves the machine on after this code: the owner is at the keyboard
+        raise SystemExit(130) from None
     except Stopped as error:
         raise SystemExit(str(error)) from None
     finally:
         lanes.close()
         print(f'รวม {chapters} ตอน')
+        if pages:
+            print(f'ความเร็วรวม: {pages} หน้า = {pages * 3600 / (time.time() - working):.0f} หน้าต่อชั่วโมง '
+                  f'(ไม่นับตอนเปิดโปรแกรม {(working - opening) / 60:.0f} นาที)')
 
 
 if __name__ == '__main__':

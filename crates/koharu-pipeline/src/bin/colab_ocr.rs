@@ -1,6 +1,7 @@
 //! Reads and cleans pages without translating them, for `ops/colab/ocr_worker.py`.
 //!
-//! One process per Colab session, so the models load once. Each stdin line is a
+//! `colab_ocr paddle` reads with PaddleOCR-VL, for Chinese, which the usual reader gets wrong.
+//! One process reads many folders, so the models load once. Each stdin line is a
 //! folder of page images; every page `N.ext` gets `N.clean.png` (text erased) and
 //! `N.json` (page size and one box per text with its source) beside it. Answers on
 //! stdout: `@@page N`, then `@@done` or `@@error <reason>` for the folder.
@@ -47,7 +48,11 @@ async fn main() -> Result<()> {
     koharu_ml::init().await?;
     // The farm's models; the translation settings are never used here.
     let config = PipelineConfig {
-        ocr: OcrModel::HayaiOcr,
+        ocr: if std::env::args().nth(1).as_deref() == Some("paddle") {
+            OcrModel::PaddleOcrVl1_6
+        } else {
+            OcrModel::HayaiOcr
+        },
         inpainting: InpaintingModel::LaMa {},
         ..PipelineConfig::default()
     };
