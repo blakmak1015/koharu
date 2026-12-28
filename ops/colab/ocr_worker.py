@@ -242,7 +242,8 @@ def peak_memory(pid):
 class Lanes:
     """The koharu copies on this GPU. Each reads a page of its own with its own models, so a page comes
     out the same however many run. Starts with one, adds one while the GPU and the machine have room for
-    it, and goes back when one runs out of memory or the pages come out slower than before."""
+    it, and goes back when the pages come out slower than before (for good) or when one runs out of memory
+    (tried again after some pages, twice as many each time)."""
 
     def __init__(self, command):
         self.command = command
@@ -250,6 +251,8 @@ class Lanes:
         self.running = [Koharu(command)]
         self.read = {self.running[0]: 0}  # pages by each copy
         self.most = MOST_LANES
+        self.rest = 0  # pages still to read before another copy may be tried
+        self.next_rest = 100
         self.opening = False
         self.before = 0  # pages per second with one copy fewer
         self.judged = True
@@ -265,6 +268,7 @@ class Lanes:
             if koharu not in self.read:
                 return False
             self.read[koharu] += 1
+            self.rest = max(0, self.rest - 1)
             # the first page of a copy also loads its models: the clock starts once all are past it
             if self.opening or not all(self.read.values()):
                 return False
@@ -281,7 +285,7 @@ class Lanes:
                     self.remove(self.running[-1], f'{len(self.running)} หน้าพร้อมกันช้ากว่าเดิม')
                     return False
             # a new copy first loads its models, which a few last pages would not pay back
-            if len(self.running) >= self.most or left < 8:
+            if len(self.running) >= self.most or self.rest or left < 8:
                 return False
             use = gpu_use()
             if not use:
@@ -291,6 +295,8 @@ class Lanes:
             own = max(peak_memory(copy.process.pid) for copy in self.running) * 1.2
             self.opening = total - used > needed and free_memory() > own
             self.before = speed
+            if self.opening:
+                print(f'\n  หน่วยความจำว่างพอ — ลองทำพร้อมกัน {len(self.running) + 1} หน้า')
             return self.opening
 
     def open(self):
@@ -311,7 +317,7 @@ class Lanes:
             return koharu
 
     def remove(self, koharu, reason):
-        """Drops a copy for good (call with the lock held); False when it is the only one."""
+        """Drops a copy (call with the lock held); False when it is the only one."""
         if koharu not in self.running or len(self.running) == 1:
             return False
         self.running.remove(koharu)
@@ -327,7 +333,11 @@ class Lanes:
         if isinstance(error, RuntimeError) and 'memory' not in str(error).lower():
             return False
         with self.lock:
-            return self.remove(koharu, 'หน่วยความจำไม่พอ')
+            if not self.remove(koharu, 'หน่วยความจำไม่พอ'):
+                return False
+            self.most += 1
+            self.rest, self.next_rest = self.next_rest, self.next_rest * 2
+            return True
 
     def close(self):
         for koharu in self.running + self.dropped:
