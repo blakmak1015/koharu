@@ -28,8 +28,13 @@ from PIL import Image, ImageDraw, ImageFont
 SITE = os.environ.get('MANGATH_SITE', 'https://manga-th.net')
 AGENT_API = '/api/admin/translation/agent/'
 HEARTBEAT_SECONDS = 30  # the site takes the chapter back after 3 minutes of silence
-TRIES = 3
-TRANSFERS = 6  # pages downloaded or uploaded at once, while koharu works on others
+TRIES = 6
+WAIT = 180  # seconds without an answer before a request is sent again
+PAGE_WAIT = 20  # the same for one page image, which normally takes a second or two
+TRANSFERS = 6  # pages downloaded at once, and as many uploaded, while koharu works on others
+SPACING = 0.12  # seconds between requests: the site refuses a key after 600 a minute
+# the site answers 400 to these too, though the same request works a moment later
+PASSING = re.compile(r'D1_ERROR|connection|timed? ?out|overloaded|internal error', re.I)
 MOST_LANES = min(6, os.cpu_count() or 1)  # koharu copies side by side: each keeps about one CPU core busy
 WEBP_MAX_SIDE = 16383
 FONT = os.environ.get('WATERMARK_FONT', '/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf')
@@ -39,27 +44,43 @@ class Stopped(Exception):
     """The site refused the key: no other chapter would work either."""
 
 
-def http(url, data=None, content_type=None, key=None, tries=TRIES):
+pace = threading.Lock()
+next_request = 0.0
+
+
+def wait_turn():
+    global next_request
+    with pace:
+        turn = max(time.monotonic(), next_request)
+        next_request = turn + SPACING
+    time.sleep(max(0.0, turn - time.monotonic()))
+
+
+def http(url, data=None, content_type=None, key=None, tries=TRIES, timeout=WAIT):
     headers = {'User-Agent': 'koharu-colab'}
     if content_type:
         headers['Content-Type'] = content_type
     if key:
         headers['x-translation-agent-token'] = key
     for attempt in range(1, tries + 1):
+        wait_turn()
         try:
             request = urllib.request.Request(url, data=data, headers=headers)
-            with urllib.request.urlopen(request, timeout=180) as response:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
                 return response.read()
         except urllib.error.HTTPError as error:
             body = error.read()[:300].decode('utf-8', 'replace')
             if error.code in (401, 403):
                 raise Stopped(f'เว็บไม่รับกุญแจนี้ (HTTP {error.code}): {body}') from None
-            if (error.code < 500 and error.code != 429) or attempt == tries:
-                raise RuntimeError(f'HTTP {error.code} {urllib.parse.urlsplit(url).path}: {body}') from None
+            passing = error.code >= 500 or error.code == 429 or bool(PASSING.search(body))
+            if not passing or attempt == tries:
+                # "timed out" makes the site put the chapter back in the queue instead of failing it
+                reason = 'timed out: ' if passing else ''
+                raise RuntimeError(f'{reason}HTTP {error.code} {urllib.parse.urlsplit(url).path}: {body}') from None
         except OSError as error:
             if attempt == tries:
                 raise RuntimeError(f'timed out: {urllib.parse.urlsplit(url).path}: {error}') from None
-        time.sleep(2 * attempt)
+        time.sleep(min(30, 2 ** attempt))
 
 
 class Site:
@@ -320,7 +341,7 @@ def run_chapter(site, lanes, claim):
     def heartbeat():
         while True:
             try:
-                site.post('heartbeat', {'jobId': job_id, 'page': done, 'pages': len(pages)}, tries=1)
+                site.post('heartbeat', {'jobId': job_id, 'page': done, 'pages': len(pages)}, tries=1, timeout=20)
             except Exception as error:  # a missed one is harmless; a lost chapter shows at the next upload
                 print('  heartbeat:', error)
             if finished.wait(HEARTBEAT_SECONDS):
@@ -339,7 +360,8 @@ def run_chapter(site, lanes, claim):
         # one folder per page, so koharu can start before the rest has arrived
         own = f"{folder}/{page['pageNumber']:04d}"
         os.mkdir(own)
-        return own, split_page(f'{own}/page', http(SITE + page['imageUrl'], key=site.key))
+        data = http(SITE + page['imageUrl'], key=site.key, timeout=PAGE_WAIT)
+        return own, split_page(f'{own}/page', data)
 
     def send(page, own, parts):
         clean, read = join_page(parts)
@@ -352,14 +374,19 @@ def run_chapter(site, lanes, claim):
         }
 
     def work(koharu):
-        nonlocal done
+        nonlocal done, left, idle
         try:
             koharu = koharu or lanes.open()
             while koharu in lanes.running and not errors:
-                try:
-                    index = waiting.popleft()
-                except IndexError:
-                    return
+                asked = time.time()
+                with arrival:  # whichever page is here: a slow one must not hold up the others
+                    while not ready and left and not errors:
+                        arrival.wait(1)
+                    if not ready:
+                        return
+                    index = ready.popleft()
+                    left -= 1
+                    idle += time.time() - asked
                 own, parts = downloads[index].result()
                 try:
                     koharu.read_folder(own)
@@ -369,13 +396,16 @@ def run_chapter(site, lanes, claim):
                     for name in os.listdir(own):  # what it had written of this page
                         if f'{own}/{name}' not in [stem for stem, _ in parts]:
                             os.remove(f'{own}/{name}')
-                    waiting.appendleft(index)
+                    with arrival:
+                        ready.appendleft(index)
+                        left += 1
+                        arrival.notify()
                     break
-                uploads[index] = transfers.submit(send, pages[index], own, parts)
+                uploads[index] = uploading.submit(send, pages[index], own, parts)
                 with counting:
                     done += 1
                     print(f'\r  หน้า {done}/{len(pages)}', end='', flush=True)
-                if lanes.page_done(koharu, len(waiting)):
+                if lanes.page_done(koharu, left):
                     start_work(None)
             if koharu and koharu not in lanes.running:
                 koharu.close()  # frees its memory for the others
@@ -390,15 +420,25 @@ def run_chapter(site, lanes, claim):
     threading.Thread(target=heartbeat, daemon=True).start()
     threading.Thread(target=watch_gpu, daemon=True).start()
     folder = tempfile.mkdtemp()
-    transfers = ThreadPoolExecutor(TRANSFERS)
-    waiting = collections.deque(range(len(pages)))
+    downloading, uploading = ThreadPoolExecutor(TRANSFERS), ThreadPoolExecutor(TRANSFERS)
+    ready, left = collections.deque(), len(pages)  # pages that arrived, pages koharu has still to start
+    idle = 0.0  # seconds koharu copies spent without a page, all added up
+    arrival = threading.Condition()
+
+    def arrived(index):
+        with arrival:
+            ready.append(index)
+            arrival.notify()
+
     errors, threads, uploads = [], [], {}
     counting = threading.Lock()
     try:
         started = time.time()
-        downloads = [transfers.submit(download, page) for page in pages]
+        downloads = [downloading.submit(download, page) for page in pages]
+        for index, download_ in enumerate(downloads):
+            download_.add_done_callback(lambda _, index=index: arrived(index))
         lanes.restart_clock()
-        while waiting and not errors:  # again when a dropped copy gave its page back after the others were through
+        while left and not errors:  # again when a dropped copy gave its page back after the others were through
             for koharu in list(lanes.running):
                 start_work(koharu)
             while threads:
@@ -410,14 +450,15 @@ def run_chapter(site, lanes, claim):
         result = [uploads[index].result() for index in range(len(pages))]
         site.post('complete', {'jobId': job_id, 'ocrOnly': True, 'pages': result})
         print(f'  เวลา: {(read - started) / len(pages):.1f} วินาทีต่อหน้า | ทำพร้อมกัน {len(lanes.running)} หน้า '
-              f'| รอส่งท้าย {time.time() - read:.0f} วินาที')
+              f'| รอดาวน์โหลด {idle / len(lanes.running):.0f} วินาที | รอส่งท้าย {time.time() - read:.0f} วินาที')
         if gpu:
             print(f'  GPU: ทำงานเฉลี่ย {sum(use[0] for use in gpu) / len(gpu):.0f}% | หน่วยความจำสูงสุด '
                   f'{max(use[1] for use in gpu) / 1024:.1f} จาก {gpu[0][2] / 1024:.1f} GB')
         return sum(len(page['textBlocks']) for page in result)
     finally:
         finished.set()
-        transfers.shutdown(wait=False, cancel_futures=True)
+        downloading.shutdown(wait=False, cancel_futures=True)
+        uploading.shutdown(wait=False, cancel_futures=True)
         shutil.rmtree(folder, ignore_errors=True)
 
 
