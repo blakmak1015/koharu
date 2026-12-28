@@ -87,9 +87,9 @@ impl Worker {
                 .file_stem()
                 .and_then(|stem| stem.to_str())
                 .context("page file has no name")?;
-            self.page(&path, name)
-                .await
-                .with_context(|| format!("page {name}"))?;
+            let read = self.page(&path, name).await;
+            self.renderer.forget_pages();
+            read.with_context(|| format!("page {name}"))?;
             println!("@@page {name}");
         }
         Ok(())

@@ -244,6 +244,13 @@ impl Renderer {
         .map_err(Error::FontResource)
     }
 
+    /// Forgets every page rendered so far, decoded images included, for callers that
+    /// never render a page twice. Retained nodes hold their images outside the image budget.
+    pub fn forget_pages(&self) {
+        self.discard_retained_nodes();
+        *self.inner.images.lock() = ImageCache::new();
+    }
+
     /// Discards retained Vello nodes after their presentation resource lifetime ends.
     pub fn discard_retained_nodes(&self) {
         self.inner.nodes.lock().entries.clear();
