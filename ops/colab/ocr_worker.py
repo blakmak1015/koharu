@@ -6,6 +6,7 @@ Usage: MANGATH_AGENT_KEY=mdk_... python ocr_worker.py <colab_ocr binary> [chapte
 Ctrl+C (Colab's stop button) hands the current chapter back to the queue.
 """
 
+import collections
 import io
 import json
 import os
@@ -28,7 +29,8 @@ SITE = os.environ.get('MANGATH_SITE', 'https://manga-th.net')
 AGENT_API = '/api/admin/translation/agent/'
 HEARTBEAT_SECONDS = 30  # the site takes the chapter back after 3 minutes of silence
 TRIES = 3
-TRANSFERS = 6  # pages downloaded or uploaded at once, while koharu works on another
+TRANSFERS = 6  # pages downloaded or uploaded at once, while koharu works on others
+MOST_LANES = min(6, os.cpu_count() or 1)  # koharu copies side by side: each keeps about one CPU core busy
 WEBP_MAX_SIDE = 16383
 FONT = os.environ.get('WATERMARK_FONT', '/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf')
 
@@ -203,7 +205,113 @@ def gpu_use():
         return None
 
 
-def run_chapter(site, koharu, claim):
+def free_memory():
+    """MB of the machine's own memory (not the GPU's) that a new process could take."""
+    with open('/proc/meminfo') as file:
+        return next(int(line.split()[1]) for line in file if line.startswith('MemAvailable')) // 1024
+
+
+def peak_memory(pid):
+    with open(f'/proc/{pid}/status') as file:
+        return next((int(line.split()[1]) for line in file if line.startswith('VmHWM')), 0) // 1024
+
+
+class Lanes:
+    """The koharu copies on this GPU. Each reads a page of its own with its own models, so a page comes
+    out the same however many run. Starts with one, adds one while the GPU and the machine have room for
+    it, and goes back when one runs out of memory or the pages come out slower than before."""
+
+    def __init__(self, binary):
+        self.binary = binary
+        self.lock = threading.Lock()
+        self.running = [Koharu(binary)]
+        self.read = {self.running[0]: 0}  # pages by each copy
+        self.most = MOST_LANES
+        self.opening = False
+        self.before = 0  # pages per second with one copy fewer
+        self.judged = True
+        self.dropped = []
+        self.restart_clock()
+
+    def restart_clock(self):
+        self.clock, self.counted = None, 0
+
+    def page_done(self, koharu, left):
+        """Counts a page, with `left` still to start; True when one more copy should be opened."""
+        with self.lock:
+            if koharu not in self.read:
+                return False
+            self.read[koharu] += 1
+            # the first page of a copy also loads its models: the clock starts once all are past it
+            if self.opening or not all(self.read.values()):
+                return False
+            if self.clock is None:
+                self.clock = time.time()
+                return False
+            self.counted += 1
+            if self.counted < 4 * len(self.running):
+                return False
+            speed = self.counted / (time.time() - self.clock)
+            if not self.judged:
+                self.judged = True
+                if speed < self.before * 0.95:
+                    self.remove(self.running[-1], f'{len(self.running)} หน้าพร้อมกันช้ากว่าเดิม')
+                    return False
+            # a new copy first loads its models, which a few last pages would not pay back
+            if len(self.running) >= self.most or left < 8:
+                return False
+            use = gpu_use()
+            if not use:
+                return False
+            _, used, total = use
+            needed = used / len(self.running) * 1.2
+            own = max(peak_memory(copy.process.pid) for copy in self.running) * 1.2
+            self.opening = total - used > needed and free_memory() > own
+            self.before = speed
+            return self.opening
+
+    def open(self):
+        """One more copy, None when it does not start."""
+        try:
+            koharu = Koharu(self.binary)
+        except SystemExit:
+            koharu = None
+        with self.lock:
+            self.opening = False
+            self.restart_clock()
+            if koharu:
+                self.running.append(koharu)
+                self.read[koharu] = 0
+                self.judged = False
+            else:
+                self.most = len(self.running)
+            return koharu
+
+    def remove(self, koharu, reason):
+        """Drops a copy for good (call with the lock held); False when it is the only one."""
+        if koharu not in self.running or len(self.running) == 1:
+            return False
+        self.running.remove(koharu)
+        self.dropped.append(koharu)
+        del self.read[koharu]
+        self.most = len(self.running)
+        self.restart_clock()
+        print(f'\n  {reason} — เหลือทำพร้อมกัน {self.most} หน้า')
+        return True
+
+    def failed(self, koharu, error):
+        """True when the page may be tried again on the copies that are left."""
+        if isinstance(error, RuntimeError) and 'memory' not in str(error).lower():
+            return False
+        with self.lock:
+            return self.remove(koharu, 'หน่วยความจำไม่พอ')
+
+    def close(self):
+        for koharu in self.running + self.dropped:
+            koharu.close()
+
+
+def run_chapter(site, lanes, claim):
     job_id = claim['job']['id']
     pages = claim['pages']
     done = 0
@@ -243,30 +351,66 @@ def run_chapter(site, koharu, claim):
             'pageWidth': read['width'], 'pageHeight': read['height'],
         }
 
+    def work(koharu):
+        nonlocal done
+        try:
+            koharu = koharu or lanes.open()
+            while koharu in lanes.running and not errors:
+                try:
+                    index = waiting.popleft()
+                except IndexError:
+                    return
+                own, parts = downloads[index].result()
+                try:
+                    koharu.read_folder(own)
+                except (RuntimeError, SystemExit) as error:
+                    if not lanes.failed(koharu, error):
+                        raise
+                    for name in os.listdir(own):  # what it had written of this page
+                        if f'{own}/{name}' not in [stem for stem, _ in parts]:
+                            os.remove(f'{own}/{name}')
+                    waiting.appendleft(index)
+                    break
+                uploads[index] = transfers.submit(send, pages[index], own, parts)
+                with counting:
+                    done += 1
+                    print(f'\r  หน้า {done}/{len(pages)}', end='', flush=True)
+                if lanes.page_done(koharu, len(waiting)):
+                    start_work(None)
+            if koharu and koharu not in lanes.running:
+                koharu.close()  # frees its memory for the others
+        except (Exception, SystemExit) as error:
+            errors.append(error)
+
+    def start_work(koharu):
+        thread = threading.Thread(target=work, args=[koharu], daemon=True)
+        threads.append(thread)
+        thread.start()
+
     threading.Thread(target=heartbeat, daemon=True).start()
     threading.Thread(target=watch_gpu, daemon=True).start()
     folder = tempfile.mkdtemp()
     transfers = ThreadPoolExecutor(TRANSFERS)
-    waited, read_times = 0, []
+    waiting = collections.deque(range(len(pages)))
+    errors, threads, uploads = [], [], {}
+    counting = threading.Lock()
     try:
+        started = time.time()
         downloads = [transfers.submit(download, page) for page in pages]
-        uploads = []
-        for page, arriving in zip(pages, downloads):
-            start = time.time()
-            own, parts = arriving.result()
-            arrived = time.time()
-            koharu.read_folder(own)
-            waited += arrived - start
-            read_times.append(time.time() - arrived)
-            uploads.append(transfers.submit(send, page, own, parts))
-            done += 1
-            print(f'\r  หน้า {done}/{len(pages)}', end='', flush=True)
+        lanes.restart_clock()
+        while waiting and not errors:  # again when a dropped copy gave its page back after the others were through
+            for koharu in list(lanes.running):
+                start_work(koharu)
+            while threads:
+                threads.pop().join()
+        if errors:
+            raise errors[0]
         print()
-        start = time.time()
-        result = [upload.result() for upload in uploads]
+        read = time.time()
+        result = [uploads[index].result() for index in range(len(pages))]
         site.post('complete', {'jobId': job_id, 'ocrOnly': True, 'pages': result})
-        print(f'  เวลา: รอดาวน์โหลด {waited:.0f} | หน้าแรก {read_times[0]:.0f} | หน้าต่อไปเฉลี่ย '
-              f'{sum(read_times[1:]) / max(1, len(read_times) - 1):.1f} | รอส่งท้าย {time.time() - start:.0f} วินาที')
+        print(f'  เวลา: {(read - started) / len(pages):.1f} วินาทีต่อหน้า | ทำพร้อมกัน {len(lanes.running)} หน้า '
+              f'| รอส่งท้าย {time.time() - read:.0f} วินาที')
         if gpu:
             print(f'  GPU: ทำงานเฉลี่ย {sum(use[0] for use in gpu) / len(gpu):.0f}% | หน่วยความจำสูงสุด '
                   f'{max(use[1] for use in gpu) / 1024:.1f} จาก {gpu[0][2] / 1024:.1f} GB')
@@ -287,7 +431,7 @@ def give_back(site, job_id, message):
 def main(binary, limit=None):
     site = Site(os.environ['MANGATH_AGENT_KEY'].strip())
     print('กำลังเปิด koharu (ครั้งแรกของวันจะโหลดโมเดลก่อน)')
-    koharu = Koharu(binary)
+    lanes = Lanes(binary)
     chapters = failures = 0
     try:
         while limit is None or chapters < limit:
@@ -310,7 +454,7 @@ def main(binary, limit=None):
             started = time.time()
             print(f"งาน {job_id[:8]}: {len(claim['pages'])} หน้า")
             try:
-                boxes = run_chapter(site, koharu, claim)
+                boxes = run_chapter(site, lanes, claim)
             except KeyboardInterrupt:
                 give_back(site, job_id, 'timed out: Colab was stopped by its owner')
                 raise
@@ -332,7 +476,7 @@ def main(binary, limit=None):
     except Stopped as error:
         raise SystemExit(str(error)) from None
     finally:
-        koharu.close()
+        lanes.close()
         print(f'รวม {chapters} ตอน')
 
 
