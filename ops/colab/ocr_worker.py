@@ -338,13 +338,15 @@ def run_chapter(site, lanes, claim):
     pages = claim['pages']
     done = 0
     finished = threading.Event()
+    handing_in = False
 
     def heartbeat():
         while True:
             try:
                 site.post('heartbeat', {'jobId': job_id, 'page': done, 'pages': len(pages)}, tries=1, timeout=20)
             except Exception as error:  # a missed one is harmless; a lost chapter shows at the next upload
-                print('  heartbeat:', error)
+                if not handing_in:  # the site closes the job before its answer to `complete` arrives
+                    print('  heartbeat:', error)
             if finished.wait(HEARTBEAT_SECONDS):
                 return
 
@@ -449,6 +451,7 @@ def run_chapter(site, lanes, claim):
         print()
         read = time.time()
         result = [uploads[index].result() for index in range(len(pages))]
+        handing_in = True
         site.post('complete', {'jobId': job_id, 'ocrOnly': True, 'pages': result})
         print(f'  เวลา: {(read - started) / len(pages):.1f} วินาทีต่อหน้า | ทำพร้อมกัน {len(lanes.running)} หน้า '
               f'| รอดาวน์โหลด {idle / len(lanes.running):.0f} วินาที | รอส่งท้าย {time.time() - read:.0f} วินาที')
