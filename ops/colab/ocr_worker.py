@@ -19,6 +19,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
@@ -27,6 +28,7 @@ SITE = os.environ.get('MANGATH_SITE', 'https://manga-th.net')
 AGENT_API = '/api/admin/translation/agent/'
 HEARTBEAT_SECONDS = 30  # the site takes the chapter back after 3 minutes of silence
 TRIES = 3
+TRANSFERS = 6  # pages downloaded or uploaded at once, while koharu works on another
 WEBP_MAX_SIDE = 16383
 FONT = os.environ.get('WATERMARK_FONT', '/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf')
 
@@ -50,7 +52,7 @@ def http(url, data=None, content_type=None, key=None, tries=TRIES):
             body = error.read()[:300].decode('utf-8', 'replace')
             if error.code in (401, 403):
                 raise Stopped(f'เว็บไม่รับกุญแจนี้ (HTTP {error.code}): {body}') from None
-            if error.code < 500 or attempt == tries:
+            if (error.code < 500 and error.code != 429) or attempt == tries:
                 raise RuntimeError(f'HTTP {error.code} {urllib.parse.urlsplit(url).path}: {body}') from None
         except OSError as error:
             if attempt == tries:
@@ -80,20 +82,18 @@ class Koharu:
             [binary], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding='utf-8')
         self.answer()
 
-    def answer(self, on_page=lambda name: None):
+    def answer(self):
         for line in self.process.stdout:
-            if line.startswith('@@page'):
-                on_page(line.split()[1])
-            elif line.startswith('@@error'):
+            if line.startswith('@@error'):
                 raise RuntimeError(line[len('@@error'):].strip())
-            elif line.startswith('@@'):
+            if line.startswith('@@') and not line.startswith('@@page'):
                 return
         raise SystemExit(f'koharu หยุดทำงาน (exit {self.process.wait()}) ดูข้อความด้านบน')
 
-    def read_folder(self, folder, on_page):
+    def read_folder(self, folder):
         self.process.stdin.write(folder + '\n')
         self.process.stdin.flush()
-        self.answer(on_page)
+        self.answer()
 
     def close(self):
         self.process.kill()
@@ -192,6 +192,17 @@ def site_boxes(page):
     return boxes
 
 
+def gpu_use():
+    """(percent busy, MB used, MB in all) of the GPU right now, None without one."""
+    try:
+        line = subprocess.run(
+            ['nvidia-smi', '--query-gpu=utilization.gpu,memory.used,memory.total', '--format=csv,noheader,nounits'],
+            capture_output=True, text=True, timeout=10).stdout
+        return tuple(int(value) for value in line.splitlines()[0].split(','))
+    except (OSError, subprocess.SubprocessError, ValueError, IndexError):
+        return None
+
+
 def run_chapter(site, koharu, claim):
     job_id = claim['job']['id']
     pages = claim['pages']
@@ -207,37 +218,62 @@ def run_chapter(site, koharu, claim):
             if finished.wait(HEARTBEAT_SECONDS):
                 return
 
-    def page_done(name):
-        nonlocal done
-        if name not in last_parts:
-            return
-        done += 1
-        print(f'\r  หน้า {done}/{len(pages)}', end='', flush=True)
+    gpu = []
 
-    parts = {}
-    last_parts = set()
+    def watch_gpu():
+        while not finished.wait(2):
+            use = gpu_use()
+            if not use:
+                return
+            gpu.append(use)
+
+    def download(page):
+        # one folder per page, so koharu can start before the rest has arrived
+        own = f"{folder}/{page['pageNumber']:04d}"
+        os.mkdir(own)
+        return own, split_page(f'{own}/page', http(SITE + page['imageUrl'], key=site.key))
+
+    def send(page, own, parts):
+        clean, read = join_page(parts)
+        shutil.rmtree(own)
+        return {
+            'pageNumber': page['pageNumber'],
+            'inpaintedImageUrl': site.upload(job_id, page['pageNumber'], *branded(clean)),
+            'textBlocks': site_boxes(read),
+            'pageWidth': read['width'], 'pageHeight': read['height'],
+        }
+
     threading.Thread(target=heartbeat, daemon=True).start()
+    threading.Thread(target=watch_gpu, daemon=True).start()
     folder = tempfile.mkdtemp()
+    transfers = ThreadPoolExecutor(TRANSFERS)
+    waited, read_times = 0, []
     try:
-        for page in pages:
-            number = page['pageNumber']
-            parts[number] = split_page(f'{folder}/{number:04d}', http(SITE + page['imageUrl'], key=site.key))
-            last_parts.add(os.path.basename(parts[number][-1][0]))
-        koharu.read_folder(folder, page_done)
+        downloads = [transfers.submit(download, page) for page in pages]
+        uploads = []
+        for page, arriving in zip(pages, downloads):
+            start = time.time()
+            own, parts = arriving.result()
+            arrived = time.time()
+            koharu.read_folder(own)
+            waited += arrived - start
+            read_times.append(time.time() - arrived)
+            uploads.append(transfers.submit(send, page, own, parts))
+            done += 1
+            print(f'\r  หน้า {done}/{len(pages)}', end='', flush=True)
         print()
-        result = []
-        for page in pages:
-            clean, read = join_page(parts[page['pageNumber']])
-            result.append({
-                'pageNumber': page['pageNumber'],
-                'inpaintedImageUrl': site.upload(job_id, page['pageNumber'], *branded(clean)),
-                'textBlocks': site_boxes(read),
-                'pageWidth': read['width'], 'pageHeight': read['height'],
-            })
+        start = time.time()
+        result = [upload.result() for upload in uploads]
         site.post('complete', {'jobId': job_id, 'ocrOnly': True, 'pages': result})
+        print(f'  เวลา: รอดาวน์โหลด {waited:.0f} | หน้าแรก {read_times[0]:.0f} | หน้าต่อไปเฉลี่ย '
+              f'{sum(read_times[1:]) / max(1, len(read_times) - 1):.1f} | รอส่งท้าย {time.time() - start:.0f} วินาที')
+        if gpu:
+            print(f'  GPU: ทำงานเฉลี่ย {sum(use[0] for use in gpu) / len(gpu):.0f}% | หน่วยความจำสูงสุด '
+                  f'{max(use[1] for use in gpu) / 1024:.1f} จาก {gpu[0][2] / 1024:.1f} GB')
         return sum(len(page['textBlocks']) for page in result)
     finally:
         finished.set()
+        transfers.shutdown(wait=False, cancel_futures=True)
         shutil.rmtree(folder, ignore_errors=True)
 
 
