@@ -36,7 +36,8 @@ TRANSFERS = 6  # pages downloaded at once, and as many uploaded, while koharu wo
 SPACING = 0.12  # seconds between requests: the site refuses a key after 600 a minute
 # the site answers 400 to these too, though the same request works a moment later
 PASSING = re.compile(r'D1_ERROR|connection|timed? ?out|overloaded|internal error', re.I)
-MOST_LANES = min(6, os.cpu_count() or 1)  # koharu copies side by side: each keeps about one CPU core busy
+CORES = os.cpu_count() or 1
+MOST_LANES = min(6, CORES + 1)  # koharu copies side by side: each uses most of one CPU core and waits in between
 WEBP_MAX_SIDE = 16383
 FONT = os.environ.get('WATERMARK_FONT', '/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf')
 
@@ -534,7 +535,8 @@ def main(binary, limit=None):
         print(f'รวม {chapters} ตอน')
         if pages:
             print(f'ความเร็วรวม: {pages} หน้า = {pages * 3600 / (time.time() - working):.0f} หน้าต่อชั่วโมง '
-                  f'(ไม่นับตอนเปิดโปรแกรม {(working - opening) / 60:.0f} นาที)')
+                  f'(ไม่นับตอนเปิดโปรแกรม {(working - opening) / 60:.0f} นาที)'
+            print(f'เครื่อง: ซีพียู {CORES} คอร์')
 
 
 if __name__ == '__main__':

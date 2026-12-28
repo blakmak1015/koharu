@@ -74,32 +74,43 @@ impl Model {
         Ok(())
     }
 
+    /// Reads all `inputs` together and returns the token ids of each.
     pub(super) fn generate(
         &self,
-        input: &ImageInput,
+        inputs: &[ImageInput],
         tokenizer: &Tokenizer,
         device: Device,
-    ) -> Result<Vec<i64>> {
+    ) -> Result<Vec<Vec<i64>>> {
         let kind = self.vs.kind();
         ensure!(
-            input.pixel_values.size()[1] == siglip2::MAX_NUM_PATCHES as i64,
+            inputs
+                .iter()
+                .all(|input| input.pixel_values.size()[1] == siglip2::MAX_NUM_PATCHES as i64),
             "Hayai OCR expects {} patch tokens",
             siglip2::MAX_NUM_PATCHES
         );
-        let pixel_values = input.pixel_values.to_kind(kind);
-        let [patch_height, patch_width] = input.spatial_shape;
+        let batch = inputs.len() as i64;
+        let stack = |part: fn(&ImageInput) -> &Tensor| {
+            Tensor::cat(&inputs.iter().map(part).collect::<Vec<_>>(), 0)
+        };
+        let pixel_values = stack(|input| &input.pixel_values).to_kind(kind);
+        let shapes = inputs
+            .iter()
+            .map(|input| input.spatial_shape)
+            .collect::<Vec<_>>();
 
         // The encoder masks padded patches as attention keys only; their query
         // rows still produce outputs that remain part of the visual prefix.
-        let key_mask = additive_mask(&input.attention_mask, kind);
-        let visual_features =
-            self.vision_encoder
-                .forward(&pixel_values, patch_height, patch_width, Some(&key_mask));
+        let key_mask = additive_mask(&stack(|input| &input.attention_mask), kind);
+        let visual_features = self
+            .vision_encoder
+            .forward(&pixel_values, &shapes, Some(&key_mask));
         let vision_embeddings = self.decoder.projector.forward(&visual_features);
 
         let bos = Tensor::from_slice(&[self.bos_token_id])
             .view([1, 1])
-            .to_device(pixel_values.device());
+            .to_device(pixel_values.device())
+            .expand([batch, 1], false);
         let mut hidden = Tensor::cat(
             &[
                 vision_embeddings,
@@ -129,20 +140,8 @@ impl Model {
         .unsqueeze(0)
         .unsqueeze(0);
 
-        let (visual_cos, visual_sin) = self.visual_rope(patch_height, patch_width);
-        // Rows of the visual prefix beyond this image's patch grid are padded
-        // patches; upstream leaves their angles at cos=1 / sin=0 (no rotation).
-        let covered_patches = patch_height * patch_width;
-        let padding_rows = m_vision - covered_patches;
         let build_angles = |angles: &Tensor, padding: Tensor, first_text: &Tensor| {
-            Tensor::cat(
-                &[
-                    angles.unsqueeze(0),
-                    padding.unsqueeze(0),
-                    first_text.narrow(0, 0, 1).unsqueeze(0),
-                ],
-                1,
-            )
+            Tensor::cat(&[angles, &padding, &first_text.narrow(0, 0, 1)], 0)
         };
         let identity_padding = |rows: i64, device| {
             (
@@ -150,10 +149,22 @@ impl Model {
                 Tensor::zeros([rows, decoder::HEAD_DIM / 2], (Kind::Float, device)),
             )
         };
-        let (padding_cos, padding_sin) =
-            identity_padding(padding_rows, self.text_rope_cos.device());
-        let cos = build_angles(&visual_cos, padding_cos, &self.text_rope_cos);
-        let sin = build_angles(&visual_sin, padding_sin, &self.text_rope_sin);
+        // Rows of the visual prefix beyond an image's patch grid are padded
+        // patches; upstream leaves their angles at cos=1 / sin=0 (no rotation).
+        let (cos, sin): (Vec<_>, Vec<_>) = shapes
+            .iter()
+            .map(|&[height, width]| {
+                let (visual_cos, visual_sin) = self.visual_rope(height, width);
+                let (padding_cos, padding_sin) =
+                    identity_padding(m_vision - height * width, self.text_rope_cos.device());
+                (
+                    build_angles(&visual_cos, padding_cos, &self.text_rope_cos),
+                    build_angles(&visual_sin, padding_sin, &self.text_rope_sin),
+                )
+            })
+            .unzip();
+        let cos = Tensor::stack(&cos, 0);
+        let sin = Tensor::stack(&sin, 0);
 
         let mut caches: Vec<LayerCache> = Vec::with_capacity(self.decoder.layers.len());
         for index in 0..self.decoder.layers.len() {
@@ -168,37 +179,38 @@ impl Model {
         }
         let mut logits = self.decoder.logits(&hidden)?;
 
-        let mut seen_ids = vec![self.bos_token_id];
-        logits = apply_repetition_penalty(&logits, &seen_ids, REPETITION_PENALTY);
-        let first_token = logits.argmax(-1, false).int64_value(&[0]);
-        if first_token == self.eos_token_id || first_token == tokenizer.pad_token_id() {
-            return Ok(Vec::new());
-        }
-        let mut tokens = vec![first_token];
-
-        for step in 1..MAX_NEW_TOKENS {
-            let current_input = *tokens.last().expect("a token was generated");
-            seen_ids.push(current_input);
-            let current_input = Tensor::from_slice(&[current_input])
-                .view([1, 1])
-                .to_device(pixel_values.device());
-            let embedding = self.decoder.token_embeddings.forward(&current_input);
+        // An image that has ended keeps running beside the others; what it
+        // still emits is dropped.
+        let mut seen_ids = vec![vec![self.bos_token_id]; inputs.len()];
+        let mut tokens = vec![Vec::new(); inputs.len()];
+        let mut ended = vec![false; inputs.len()];
+        for step in 1..=MAX_NEW_TOKENS {
+            logits = apply_repetition_penalty(&logits, &seen_ids, REPETITION_PENALTY);
+            let next_tokens = logits.argmax(-1, false);
+            let next_ids = Vec::<i64>::try_from(next_tokens.to_device(Device::Cpu))?;
+            for (index, &token) in next_ids.iter().enumerate() {
+                ended[index] |= token == self.eos_token_id || token == tokenizer.pad_token_id();
+                if !ended[index] {
+                    tokens[index].push(token);
+                }
+                seen_ids[index].push(token);
+            }
+            if step == MAX_NEW_TOKENS || ended.iter().all(|&ended| ended) {
+                break;
+            }
             let cos_step = self.text_rope_cos.narrow(0, step, 1).unsqueeze(0);
             let sin_step = self.text_rope_sin.narrow(0, step, 1).unsqueeze(0);
-            hidden = embedding;
+            hidden = self
+                .decoder
+                .token_embeddings
+                .forward(&next_tokens.view([batch, 1]));
             for (index, layer) in self.decoder.layers.iter().enumerate() {
                 let (next_hidden_states, present) =
                     layer.forward(&hidden, None, (&cos_step, &sin_step), caches.get(index));
                 caches[index] = present;
                 hidden = next_hidden_states;
             }
-            let mut step_logits = self.decoder.logits(&hidden)?;
-            step_logits = apply_repetition_penalty(&step_logits, &seen_ids, REPETITION_PENALTY);
-            let next_token = step_logits.argmax(-1, false).int64_value(&[0]);
-            if next_token == self.eos_token_id || next_token == tokenizer.pad_token_id() {
-                break;
-            }
-            tokens.push(next_token);
+            logits = self.decoder.logits(&hidden)?;
         }
         Ok(tokens)
     }
@@ -252,13 +264,15 @@ fn apply_rotary_emb(x: &Tensor, angles_cos: &Tensor, angles_sin: &Tensor) -> Ten
         .to_kind(original_kind)
 }
 
-fn apply_repetition_penalty(logits: &Tensor, seen_ids: &[i64], penalty: f64) -> Tensor {
+fn apply_repetition_penalty(logits: &Tensor, seen_ids: &[Vec<i64>], penalty: f64) -> Tensor {
     if penalty == 1.0 || seen_ids.is_empty() {
         return logits.shallow_clone();
     }
     // Matches Transformers' RepetitionPenaltyLogitsProcessor: negative scores
     // are multiplied, non-negative scores are divided, then scattered back.
-    let ids = Tensor::from_slice(seen_ids).view([1, seen_ids.len() as i64]);
+    let ids = Tensor::from_slice(&seen_ids.concat())
+        .view([seen_ids.len() as i64, -1])
+        .to_device(logits.device());
     let selected = logits.gather(1, &ids, false);
     let adjusted = (&selected * penalty).where_self(&selected.lt(0.0), &(&selected / penalty));
     logits.scatter(1, &ids, &adjusted)
@@ -269,8 +283,8 @@ fn apply_repetition_penalty(logits: &Tensor, seen_ids: &[i64], penalty: f64) -> 
 fn additive_mask(mask: &Tensor, kind: Kind) -> Tensor {
     (mask.lt(0.5).to_kind(Kind::Float) * f32::MIN as f64)
         .to_kind(kind)
-        .unsqueeze(0)
-        .unsqueeze(0)
+        .unsqueeze(1)
+        .unsqueeze(1)
 }
 
 #[derive(Debug)]
@@ -301,13 +315,10 @@ impl Siglip2VisionModel {
     fn forward(
         &self,
         pixel_values: &Tensor,
-        patch_height: i64,
-        patch_width: i64,
+        shapes: &[[i64; 2]],
         attention_mask: Option<&Tensor>,
     ) -> Tensor {
-        let mut hidden_states = self
-            .embeddings
-            .forward(pixel_values, patch_height, patch_width);
+        let mut hidden_states = self.embeddings.forward(pixel_values, shapes);
         for layer in &self.layers {
             hidden_states = layer.forward(&hidden_states, attention_mask);
         }
@@ -341,8 +352,15 @@ impl VisionEmbeddings {
         }
     }
 
-    fn forward(&self, pixel_values: &Tensor, height: i64, width: i64) -> Tensor {
-        let patch_embeds = self.patch_embedding.forward(pixel_values);
+    fn forward(&self, pixel_values: &Tensor, shapes: &[[i64; 2]]) -> Tensor {
+        let position_embeddings = shapes
+            .iter()
+            .map(|&[height, width]| self.position_embeddings(height, width))
+            .collect::<Vec<_>>();
+        self.patch_embedding.forward(pixel_values) + Tensor::stack(&position_embeddings, 0)
+    }
+
+    fn position_embeddings(&self, height: i64, width: i64) -> Tensor {
         // Bilinear interpolation of the square base grid to this image's patch
         // shape (upstream `resize_positional_embeddings`). Upstream enables
         // antialiasing, which the LibTorch binding does not expose; with a
@@ -363,7 +381,7 @@ impl VisionEmbeddings {
         // by repeating the first row, matching the zero-padded pixel values.
         let num_patches = height * width;
         let max_patches = siglip2::MAX_NUM_PATCHES as i64;
-        let position_embeddings = if num_patches < max_patches {
+        if num_patches < max_patches {
             let first_row = position_embeddings.select(0, 0).unsqueeze(0);
             Tensor::cat(
                 &[
@@ -374,8 +392,7 @@ impl VisionEmbeddings {
             )
         } else {
             position_embeddings
-        };
-        patch_embeds + position_embeddings.unsqueeze(0)
+        }
     }
 }
 

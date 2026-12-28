@@ -20,6 +20,10 @@ crate::model_repository!("JustANormalTinkerer/hayai-ocr-v2" @ "4a4ce477c9a8841f2
     TOKENIZER = "tokenizer.json",
 });
 
+/// Crops read together. The decoder issues one small step per character, so
+/// reading crops one by one leaves the GPU waiting for the CPU.
+const MAX_BATCH: usize = 16;
+
 /// Fast crop-level OCR for Japanese, Chinese, Korean, and English text.
 ///
 /// Port of the Hayai OCR v2 vision-to-text model: a SigLIP2 NaFlex encoder
@@ -82,10 +86,23 @@ impl HayaiOcr {
     }
 
     pub fn inference(&self, image: &DynamicImage) -> Result<String> {
+        Ok(self.inference_batch(std::slice::from_ref(image))?.remove(0))
+    }
+
+    /// One text per image, in order.
+    pub fn inference_batch(&self, images: &[DynamicImage]) -> Result<Vec<String>> {
         koharu_torch::no_grad(|| {
-            let input = self.processor.preprocess(image)?;
-            let token_ids = self.model.generate(&input, &self.tokenizer, self.device)?;
-            self.tokenizer.decode(&token_ids)
+            let mut texts = Vec::with_capacity(images.len());
+            for images in images.chunks(MAX_BATCH) {
+                let inputs = images
+                    .iter()
+                    .map(|image| self.processor.preprocess(image))
+                    .collect::<Result<Vec<_>>>()?;
+                for token_ids in self.model.generate(&inputs, &self.tokenizer, self.device)? {
+                    texts.push(self.tokenizer.decode(&token_ids)?);
+                }
+            }
+            Ok(texts)
         })
     }
 }
