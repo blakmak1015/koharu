@@ -535,7 +535,7 @@ def main(binary, limit=None):
         print(f'รวม {chapters} ตอน')
         if pages:
             print(f'ความเร็วรวม: {pages} หน้า = {pages * 3600 / (time.time() - working):.0f} หน้าต่อชั่วโมง '
-                  f'(ไม่นับตอนเปิดโปรแกรม {(working - opening) / 60:.0f} นาที)'
+                  f'(ไม่นับตอนเปิดโปรแกรม {(working - opening) / 60:.0f} นาที)')
             print(f'เครื่อง: ซีพียู {CORES} คอร์')
 
 
