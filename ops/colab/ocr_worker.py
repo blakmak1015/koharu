@@ -20,12 +20,14 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 SITE = os.environ.get('MANGATH_SITE', 'https://manga-th.net')
 AGENT_API = '/api/admin/translation/agent/'
 HEARTBEAT_SECONDS = 30  # the site takes the chapter back after 3 minutes of silence
 TRIES = 3
+WEBP_MAX_SIDE = 16383
 FONT = os.environ.get('WATERMARK_FONT', '/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf')
 
 
@@ -64,9 +66,9 @@ class Site:
         data = json.dumps(payload or {}).encode()
         return json.loads(http(SITE + AGENT_API + path, data, 'application/json', self.key, **options))
 
-    def upload(self, job_id, page_number, webp):
+    def upload(self, job_id, page_number, image, content_type):
         query = urllib.parse.urlencode({'jobId': job_id, 'pageNumber': page_number})
-        answer = http(f'{SITE}{AGENT_API}upload?{query}', webp, 'image/webp', self.key)
+        answer = http(f'{SITE}{AGENT_API}upload?{query}', image, content_type, self.key)
         return json.loads(answer)['uploaded']['url']
 
 
@@ -78,10 +80,10 @@ class Koharu:
             [binary], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding='utf-8')
         self.answer()
 
-    def answer(self, on_page=lambda: None):
+    def answer(self, on_page=lambda name: None):
         for line in self.process.stdout:
             if line.startswith('@@page'):
-                on_page()
+                on_page(line.split()[1])
             elif line.startswith('@@error'):
                 raise RuntimeError(line[len('@@error'):].strip())
             elif line.startswith('@@'):
@@ -98,17 +100,79 @@ class Koharu:
         self.process.wait()
 
 
-def branded_webp(path):
-    """The farm's mark and format (packages/koharu/lib/farm/page.ts, brandBlob)."""
-    image = Image.open(path).convert('RGB')
+def cut_rows(image):
+    """Where to cut a page of a long strip (manhwa, manhua), top and bottom included. koharu shrinks a
+    whole page to one square, so text on a very tall one gets too small to find. Same sizes as the
+    importer (webtest workers/strip-reslice.ts): the longest plain gap between 1.2x and 3.5x the width,
+    else up to 6x, else the row with the least ink."""
+    width, height = image.size
+    lowest, highest, farthest = round(width * 1.2), round(width * 3.5), width * 6
+    if height <= highest:
+        return [0, height]
+    ink = np.empty(height, dtype=np.int64)
+    for top in range(0, height, 2048):
+        rows = np.asarray(image.crop((0, top, width, min(height, top + 2048))), dtype=np.int16)
+        ink[top:top + len(rows)] = (np.abs(rows - rows[:, :1]) > 24).any(axis=2).sum(axis=1)
+    plain = ink <= width * 0.005
+
+    def gap(start, end, shortest):
+        edges = np.flatnonzero(np.diff(np.concatenate(([0], plain[start:end], [0]))))
+        length, first = max(((b - a, a) for a, b in zip(edges[::2], edges[1::2])), default=(0, 0))
+        return start + first + length // 2 if length >= shortest else None
+
+    cuts = [0]
+    while height - cuts[-1] > highest:
+        top = cuts[-1]
+        near, far = top + lowest, min(height, top + farthest)
+        # a gap shorter than this may only be the space between two lines of one text
+        shortest = max(8, round(width * 0.03))
+        cut = gap(near, top + highest, shortest) or gap(near, far, shortest) or gap(near, far, 1)
+        cuts.append(int(cut or near + ink[near:far].argmin()))
+    return cuts + [height]
+
+
+def split_page(stem, data):
+    """Writes the page for koharu, a very tall one in parts; returns [(file stem, top)]."""
+    image = Image.open(io.BytesIO(data))
+    cuts = cut_rows(image.convert('RGB')) if image.height > image.width * 3.5 else [0, image.height]
+    if len(cuts) == 2:
+        with open(stem, 'wb') as file:
+            file.write(data)
+        return [(stem, 0)]
+    image = image.convert('RGB')
+    parts = []
+    for number, (top, bottom) in enumerate(zip(cuts, cuts[1:])):
+        part = f'{stem}-{number:02d}'
+        image.crop((0, top, image.width, bottom)).save(part, 'PNG', compress_level=1)
+        parts.append((part, top))
+    return parts
+
+
+def join_page(parts):
+    """The page koharu read in parts: (cleaned image, page size and boxes)."""
+    images, boxes = [], []
+    for stem, top in parts:
+        images.append(Image.open(stem + '.clean.png').convert('RGB'))
+        with open(stem + '.json', encoding='utf-8') as file:
+            read = json.load(file)
+        boxes += [{**box, 'y': box['y'] + top} for box in read['boxes']]
+    whole = Image.new('RGB', (images[0].width, parts[-1][1] + images[-1].height))
+    for image, (_, top) in zip(images, parts):
+        whole.paste(image, (0, top))
+    return whole, {'width': whole.width, 'height': whole.height, 'boxes': boxes}
+
+
+def branded(image):
+    """The farm's mark and format (packages/koharu/lib/farm/page.ts, brandBlob): (bytes, type)."""
     width, height = image.size
     font = ImageFont.truetype(FONT, max(22, round(width * 0.045)))
     draw = ImageDraw.Draw(image, 'RGBA')
     draw.text((width - round(width * 0.02), round(height * 0.03)), 'manga-th.net',
               font=font, fill=(110, 110, 110, 128), anchor='ra')
     out = io.BytesIO()
-    image.save(out, 'WEBP', quality=92)
-    return out.getvalue()
+    kind = 'JPEG' if height > WEBP_MAX_SIDE else 'WEBP'
+    image.save(out, kind, quality=92)
+    return out.getvalue(), f'image/{kind.lower()}'
 
 
 def site_boxes(page):
@@ -143,27 +207,30 @@ def run_chapter(site, koharu, claim):
             if finished.wait(HEARTBEAT_SECONDS):
                 return
 
-    def page_done():
+    def page_done(name):
         nonlocal done
+        if name not in last_parts:
+            return
         done += 1
         print(f'\r  หน้า {done}/{len(pages)}', end='', flush=True)
 
+    parts = {}
+    last_parts = set()
     threading.Thread(target=heartbeat, daemon=True).start()
     folder = tempfile.mkdtemp()
     try:
         for page in pages:
-            with open(f"{folder}/{page['pageNumber']:04d}", 'wb') as file:
-                file.write(http(SITE + page['imageUrl'], key=site.key))
+            number = page['pageNumber']
+            parts[number] = split_page(f'{folder}/{number:04d}', http(SITE + page['imageUrl'], key=site.key))
+            last_parts.add(os.path.basename(parts[number][-1][0]))
         koharu.read_folder(folder, page_done)
         print()
         result = []
         for page in pages:
-            stem = f"{folder}/{page['pageNumber']:04d}"
-            with open(stem + '.json', encoding='utf-8') as file:
-                read = json.load(file)
+            clean, read = join_page(parts[page['pageNumber']])
             result.append({
                 'pageNumber': page['pageNumber'],
-                'inpaintedImageUrl': site.upload(job_id, page['pageNumber'], branded_webp(stem + '.clean.png')),
+                'inpaintedImageUrl': site.upload(job_id, page['pageNumber'], *branded(clean)),
                 'textBlocks': site_boxes(read),
                 'pageWidth': read['width'], 'pageHeight': read['height'],
             })
