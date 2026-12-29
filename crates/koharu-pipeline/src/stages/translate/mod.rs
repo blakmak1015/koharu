@@ -31,6 +31,7 @@ use tokio::sync::OwnedMutexGuard;
 use tracing::{Instrument as _, info_span};
 
 pub(crate) use self::conversation::{Conversation, Conversations};
+pub use self::placement::place;
 use self::{conversation::Exchange, turn::Turn};
 use super::{Member, Stopped, Task, action, key, writable};
 use crate::{PipelineConfig, Stage};

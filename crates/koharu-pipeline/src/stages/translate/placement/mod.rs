@@ -46,7 +46,7 @@ struct Lettering<'p> {
 /// near that size keeps it, running past the room. Then whatever may move, a
 /// free text, a sound effect, or a text running past its balloon, shrinks as
 /// far as keeps it off the others' letters.
-pub(super) fn place(
+pub fn place(
     project: &Project,
     page: PageId,
     translated: &[(LayerId, String)],

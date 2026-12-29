@@ -7,6 +7,7 @@
 //! https://github.com/roboflow/rf-detr/tree/4ab7c18729de9d02ffd0495795d0831b5630f01b
 
 mod config;
+mod faint;
 mod layout;
 mod measure;
 mod model;
@@ -106,12 +107,28 @@ impl KoharuLayoutHighres {
             bubble: options.bubble.unwrap_or(self.thresholds.bubble),
             panel: options.panel.unwrap_or(self.thresholds.panel),
         };
+        // Sound effects are looked for even when they aren't asked for, to tell
+        // large faint text from them.
+        let lowered = Thresholds {
+            text: thresholds.text.min(faint::THRESHOLD),
+            onomatopoeia: thresholds.onomatopoeia.min(self.thresholds.onomatopoeia),
+            ..thresholds
+        };
         let mut detections = crate::torch::inference(|| {
             let pixel_values = self.processor.preprocess(image, self.device)?;
             let output = self.model.forward(&pixel_values)?;
-            self.processor
-                .postprocess(&output, image.width(), image.height(), thresholds)
+            self.processor.postprocess(
+                &output,
+                image.width(),
+                image.height(),
+                lowered,
+                thresholds.text,
+            )
         })?;
+        faint::keep_large(&mut detections, thresholds.text, image.width());
+        detections.retain(|detection| {
+            detection.label != "onomatopoeia" || detection.score > thresholds.onomatopoeia
+        });
         suppress::suppress(&mut detections);
         Ok(Detected(detections))
     }

@@ -1,0 +1,39 @@
+# Builds the `colab_ocr` example for ops/colab/compare.ipynb, so Colab only downloads it.
+# The release is named after the commit; the notebook pins that name and the file's checksum.
+name: Colab compare
+
+on:
+  push:
+    branches: ['claude/project-thread-c3kx15']
+    paths: ['.github/workflows/colab-compare.yml', 'crates/**', 'Cargo.lock']
+
+permissions:
+  contents: write
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    # an older glibc than Colab's, so the file runs there
+    container: ubuntu:22.04
+    timeout-minutes: 120
+    steps:
+      - run: |
+          apt-get -qq update
+          apt-get -qq install -y build-essential git curl ca-certificates gh libclang-dev clang cmake nasm pkg-config \
+            libfontconfig1-dev libdbus-1-dev libssl-dev
+          curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - uses: actions/checkout@v7
+      - run: cargo build --release -p koharu-pipeline --example colab_ocr
+      - run: |
+          cd target/release/examples
+          if ldd colab_ocr | grep 'not found'; then exit 1; fi
+          sha256sum colab_ocr | tee colab_ocr.sha256
+          gh release create "colab-next-${GITHUB_SHA::12}" colab_ocr colab_ocr.sha256 --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --prerelease --title "Colab compare ${GITHUB_SHA::12}" --notes 'Built from this commit for ops/colab/compare.ipynb. Not the koharu app.'
+        env:
+          GH_TOKEN: ${{ github.token }}

@@ -110,6 +110,7 @@ impl ImageProcessor {
         image_width: u32,
         image_height: u32,
         thresholds: Thresholds,
+        sure_text: f32,
     ) -> Result<Vec<Detection>> {
         validate_thresholds(thresholds)?;
         let logits_size = output.pred_logits.size();
@@ -177,7 +178,10 @@ impl ImageProcessor {
         let labels = Vec::<i64>::try_from(labels.reshape([-1])?)?;
         let queries = Vec::<i64>::try_from(query_indexes.reshape([-1])?)?;
 
-        let kept = one_label_per_query(&queries, &labels);
+        let sure: Vec<bool> = (labels.iter().enumerate())
+            .map(|(index, &label)| label == TEXT && floats[index * 5] > sure_text)
+            .collect();
+        let kept = one_label_per_query(&queries, &sure);
         let mut detections = Vec::with_capacity(kept.len());
         for index in kept {
             let label = labels[index];
@@ -271,7 +275,7 @@ impl ImageProcessor {
 }
 
 /// The selections to keep, in their order: one per query, its text if it
-/// has one, or else its best-scoring class, which the selections, sorted by
+/// has one that is `sure`, scoring over the text threshold, or else its best-scoring class, which the selections, sorted by
 /// score, list first.
 ///
 /// RF-DETR keeps every class a query scores above its threshold, so one box
@@ -282,13 +286,13 @@ impl ImageProcessor {
 /// was right for 42 of the 56 that could be told apart: the onomatopoeia
 /// class also scores asides and balloon lettering, while the higher score
 /// was right for 29.
-fn one_label_per_query(queries: &[i64], labels: &[i64]) -> Vec<usize> {
+fn one_label_per_query(queries: &[i64], sure: &[bool]) -> Vec<usize> {
     let mut chosen = std::collections::HashMap::new();
-    for (index, (&query, &label)) in queries.iter().zip(labels).enumerate() {
+    for (index, (&query, &sure)) in queries.iter().zip(sure).enumerate() {
         chosen
             .entry(query)
             .and_modify(|kept| {
-                if label == TEXT {
+                if sure {
                     *kept = index;
                 }
             })
@@ -384,11 +388,12 @@ mod tests {
     #[test]
     fn each_query_keeps_its_text_or_else_its_best_class() {
         // Selections by score: query 3 as onomatopoeia then text, query 5 as
-        // a bubble, query 7 as a bubble then a panel.
-        let queries = [3, 3, 5, 7, 7];
-        let labels = [1, 0, 2, 2, 3];
+        // a bubble, query 7 as a bubble then a panel, query 9 as onomatopoeia
+        // then faint text.
+        let queries = [3, 3, 5, 7, 7, 9, 9];
+        let sure = [false, true, false, false, false, false, false];
 
-        assert_eq!(one_label_per_query(&queries, &labels), [1, 2, 3]);
+        assert_eq!(one_label_per_query(&queries, &sure), [1, 2, 3, 5]);
     }
 
     #[test]
