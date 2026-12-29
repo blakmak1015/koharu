@@ -29,7 +29,11 @@ jobs:
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
       - uses: actions/checkout@v7
       - uses: Swatinem/rust-cache@v2
+      # without debug information the file is 80 MB instead of 1.5 GB
       - run: cargo build --release -p koharu-pipeline --example colab_ocr
+        env:
+          CARGO_PROFILE_RELEASE_DEBUG: 'false'
+          CARGO_PROFILE_RELEASE_STRIP: 'true'
       - run: |
           cd target/release/examples
           if ldd colab_ocr | grep 'not found'; then exit 1; fi
