@@ -37,7 +37,7 @@ SPACING = 0.12  # seconds between requests: the site refuses a key after 600 a m
 # the site answers 400 to these too, though the same request works a moment later
 PASSING = re.compile(r'D1_ERROR|connection|timed? ?out|overloaded|internal error', re.I)
 CORES = os.cpu_count() or 1
-MOST_LANES = min(6, CORES + 1)  # koharu copies side by side: each uses most of one CPU core and waits in between
+MOST_LANES = min(6, CORES + 2)  # koharu copies side by side: each uses most of one CPU core and waits in between
 WEBP_MAX_SIDE = 16383
 FONT = os.environ.get('WATERMARK_FONT', '/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf')
 
@@ -253,6 +253,7 @@ class Lanes:
         self.most = MOST_LANES
         self.rest = 0  # pages still to read before another copy may be tried
         self.next_rest = 100
+        self.told = False
         self.opening = False
         self.before = 0  # pages per second with one copy fewer
         self.judged = True
@@ -297,6 +298,10 @@ class Lanes:
             self.before = speed
             if self.opening:
                 print(f'\n  หน่วยความจำว่างพอ — ลองทำพร้อมกัน {len(self.running) + 1} หน้า')
+            elif not self.told:
+                self.told = True
+                print(f'\n  ยังไม่เพิ่มเป็น {len(self.running) + 1} หน้า: GPU ว่าง {(total - used) / 1024:.1f} ต้องใช้ '
+                      f'{needed / 1024:.1f} GB | แรมเครื่องว่าง {free_memory() / 1024:.1f} ต้องใช้ {own / 1024:.1f} GB')
             return self.opening
 
     def open(self):
