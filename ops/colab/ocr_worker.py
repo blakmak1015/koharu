@@ -37,7 +37,7 @@ SPACING = 0.12  # seconds between requests: the site refuses a key after 600 a m
 # the site answers 400 to these too, though the same request works a moment later
 PASSING = re.compile(r'D1_ERROR|connection|timed? ?out|overloaded|internal error', re.I)
 CORES = os.cpu_count() or 1
-MOST_LANES = min(6, CORES + 2)  # koharu copies side by side: each uses most of one CPU core and waits in between
+MOST_LANES = min(6, CORES + 1)  # koharu copies side by side: each uses most of one CPU core and waits in between
 WEBP_MAX_SIDE = 16383
 FONT = os.environ.get('WATERMARK_FONT', '/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf')
 
@@ -242,8 +242,9 @@ def peak_memory(pid):
 class Lanes:
     """The koharu copies on this GPU. Each reads a page of its own with its own models, so a page comes
     out the same however many run. Starts with one, adds one while the GPU and the machine have room for
-    it, and goes back when the pages come out slower than before (for good) or when one runs out of memory
-    (tried again after some pages, twice as many each time)."""
+    it, and goes back when the pages come out clearly slower than before or when one runs out of memory
+    (tried again after some pages, twice as many each time). Pages differ a lot in work, so the speed with
+    each number of copies is added up over chapters and compared only after many pages."""
 
     def __init__(self, command):
         self.command = command
@@ -255,13 +256,13 @@ class Lanes:
         self.next_rest = 100
         self.told = False
         self.opening = False
-        self.before = 0  # pages per second with one copy fewer
+        self.timed = {}  # number of copies: [pages, seconds] read with that many
         self.judged = True
         self.dropped = []
         self.restart_clock()
 
     def restart_clock(self):
-        self.clock, self.counted = None, 0
+        self.clock = None
 
     def page_done(self, koharu, left):
         """Counts a page, with `left` still to start; True when one more copy should be opened."""
@@ -273,18 +274,23 @@ class Lanes:
             # the first page of a copy also loads its models: the clock starts once all are past it
             if self.opening or not all(self.read.values()):
                 return False
-            if self.clock is None:
-                self.clock = time.time()
+            copies, now, last = len(self.running), time.time(), self.clock
+            self.clock = now
+            if last is None or left < copies:  # near the end of a chapter some copies have nothing to do
                 return False
-            self.counted += 1
-            if self.counted < 4 * len(self.running):
-                return False
-            speed = self.counted / (time.time() - self.clock)
-            if not self.judged:
+            timed = self.timed.setdefault(copies, [0, 0.0])
+            timed[0] += 1
+            timed[1] += now - last
+            if not self.judged and timed[0] >= 100:
                 self.judged = True
-                if speed < self.before * 0.95:
-                    self.remove(self.running[-1], f'{len(self.running)} หน้าพร้อมกันช้ากว่าเดิม')
+                pages, seconds = self.timed[copies - 1]
+                if timed[0] / timed[1] < pages / seconds * 0.85:
+                    del self.timed[copies]
+                    self.step_back(self.running[-1], f'{copies} หน้าพร้อมกันช้ากว่าเดิม')
                     return False
+            # two at once always paid off; from there on the speed so far must be known first
+            if timed[0] < (4 if copies == 1 else 40):
+                return False
             # a new copy first loads its models, which a few last pages would not pay back
             if len(self.running) >= self.most or self.rest or left < 8:
                 return False
@@ -295,7 +301,6 @@ class Lanes:
             needed = used / len(self.running) * 1.2
             own = max(peak_memory(copy.process.pid) for copy in self.running) * 1.2
             self.opening = total - used > needed and free_memory() > own
-            self.before = speed
             if self.opening:
                 print(f'\n  หน่วยความจำว่างพอ — ลองทำพร้อมกัน {len(self.running) + 1} หน้า')
             elif not self.told:
@@ -316,21 +321,22 @@ class Lanes:
             if koharu:
                 self.running.append(koharu)
                 self.read[koharu] = 0
-                self.judged = False
+                self.judged = len(self.running) < 3
             else:
                 self.most = len(self.running)
             return koharu
 
-    def remove(self, koharu, reason):
-        """Drops a copy (call with the lock held); False when it is the only one."""
+    def step_back(self, koharu, reason):
+        """Drops a copy for a while (call with the lock held); False when it is the only one."""
         if koharu not in self.running or len(self.running) == 1:
             return False
         self.running.remove(koharu)
         self.dropped.append(koharu)
         del self.read[koharu]
-        self.most = len(self.running)
+        self.judged = True
         self.restart_clock()
-        print(f'\n  {reason} — เหลือทำพร้อมกัน {self.most} หน้า')
+        self.rest, self.next_rest = self.next_rest, self.next_rest * 2
+        print(f'\n  {reason} — เหลือทำพร้อมกัน {len(self.running)} หน้า')
         return True
 
     def failed(self, koharu, error):
@@ -338,11 +344,7 @@ class Lanes:
         if isinstance(error, RuntimeError) and 'memory' not in str(error).lower():
             return False
         with self.lock:
-            if not self.remove(koharu, 'หน่วยความจำไม่พอ'):
-                return False
-            self.most += 1
-            self.rest, self.next_rest = self.next_rest, self.next_rest * 2
-            return True
+            return self.step_back(koharu, 'หน่วยความจำไม่พอ')
 
     def close(self):
         for koharu in self.running + self.dropped:
