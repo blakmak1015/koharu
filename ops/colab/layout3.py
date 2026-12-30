@@ -23,6 +23,7 @@ TALL = 2.0  # a page taller than this many widths is read in parts: whole, it sh
 SHARED = 0.4  # widths two parts share, so that a text cut by one is whole in the other
 BIG = 0.15  # widths the short side of a sound effect takes to be art, even where it also reads as text
 PLAIN = 12  # roughness of a ground without art
+MEMORY = 4.5e9  # bytes of GPU memory for a page, weights included; more only for a page that needs it
 GROW = 2  # pixels the ink grows by on a page 700 wide: letters fade out past their edge
 
 
@@ -126,32 +127,36 @@ def strays(rgb, ground, mask, grow):
 
 
 def is_logo(rgb, box, ink):
-    """A series' title drawn as a picture: wide, thick lettering in many tones, over art. Dialogue and narration, however
-    large, have one or two tones or a plain ground. Tuned on 90 pages: the 9 coloured logos found as text there
-    match, with one block of credits and no dialogue; one drawn in plain black or white does not."""
-    if max(box[2] - box[0], box[3] - box[1]) < 0.5 * rgb.shape[1]:
+    """A series' title drawn as a picture: large, thick lettering in many tones, over art or in strong colour. Dialogue
+    and narration, however large, have one or two tones, a plain ground or no colour. Tuned on 157 pages: 25 titles
+    in many tones match, with a few blocks of credits and no dialogue; titles in one or two flat tones do not."""
+    wide = max(box[2] - box[0], box[3] - box[1]) / rgb.shape[1]
+    if wide < 0.39:
         return False
     x0, y0, x1, y1 = box.astype(int)
     ink, colours = ink[y0:y1, x0:x1], rgb[y0:y1, x0:x1].astype(int)
     mask = Image.fromarray(ink).convert('L')
     inner = np.asarray(mask.filter(ImageFilter.MinFilter(3))) > 0
-    if 2 * ink.sum() < 0.013 * rgb.shape[1] * (ink & ~inner).sum():  # the strokes' width
-        return False
     core = colours[inner]
     ground = colours[(np.asarray(mask.filter(ImageFilter.MaxFilter(9))) > 0) & ~ink]
     if len(core) < 30 or not len(ground):
         return False
+    stroke = 2 * ink.sum() / max(1, (ink & ~inner).sum()) / rgb.shape[1]
     _, counts = np.unique(core // 32 @ [64, 8, 1], return_counts=True)
     share = counts / counts.sum()
     tones = -(share * np.log2(share)).sum()
-    return tones >= 3 and roughness(ground) >= 25
+    colour = np.median(core.max(1) - core.min(1))
+    rough = roughness(ground)
+    if wide < 0.5:
+        return stroke >= 0.018 and tones >= 3.8 and colour >= 100 and rough >= 45
+    return tones >= 3 and (stroke >= 0.013 and rough >= 27 or stroke >= 0.0145 and colour >= 120)
 
 
 def page(model, image):
     """The texts to translate: [box, score, ink]. Sound effects and title logos stay on the page as they are."""
     pieces, ink, covered = lettering(model, image)
     rgb = np.asarray(image)
-    logos = [box for box, kind, _ in pieces if kind == TEXT and is_logo(rgb, box, ink & ~covered)]
+    logos = [box for box, kind, score in pieces if kind == TEXT and score >= 0.45 and is_logo(rgb, box, ink & ~covered)]
     grow = max(1, round(GROW * image.width / 700))
     texts = []
     for box, kind, score in pieces:
@@ -184,20 +189,66 @@ def page(model, image):
     return texts
 
 
+def without_bf16(model):
+    """For a T4: fp16 where the page is large and the model small, fp32 where fp16 would overflow."""
+    model.float()
+    for part in (model.backbone, model.ink, model.detail):
+        part.half()
+    koharu_layout.HALF = torch.float16
+
+    def whole(part):
+        def forward(*args, own=part.forward):
+            koharu_layout.HALF = torch.float32
+            try:
+                with torch.autocast(model.device.type, enabled=False):
+                    return own(*args)
+            finally:
+                koharu_layout.HALF = torch.float16
+        part.forward = forward
+
+    whole(model.vit)
+    whole(model.close)
+    draw = model.ink.forward
+
+    def ink(page, maps, vit):
+        found = draw(page, maps, [level.half() for level in vit])
+        if all(part.isfinite().all() for part in found):
+            return found
+        model.ink.float()
+        try:
+            return draw(page.float(), [level.float() for level in maps], vit)
+        finally:
+            model.ink.half()
+    model.ink.forward = ink
+
+
+def within_memory(model, image):
+    """`page` in MEMORY bytes of the card: PyTorch otherwise keeps every size of block it once used, for good."""
+    if model.device.type != 'cuda':
+        with torch.inference_mode():
+            return page(model, image)
+    card = torch.cuda.get_device_properties(0).total_memory
+    for share in (min(1.0, MEMORY / card), 1.0):
+        torch.cuda.set_per_process_memory_fraction(share)
+        try:
+            with torch.inference_mode():
+                return page(model, image)
+        except torch.cuda.OutOfMemoryError:
+            if share == 1.0:
+                raise
+            print('Layout 3: หน้านี้ต้องใช้หน่วยความจำเกินที่ตั้งไว้', file=sys.stderr, flush=True)
+        torch.cuda.empty_cache()
+
+
 def main():
     here = os.path.dirname(os.path.abspath(__file__))
-    # a T4 has no bf16 of its own; the model reads the same in fp32
-    whole = torch.cuda.is_available() and not torch.cuda.is_bf16_supported(including_emulation=False)
-    if whole:
-        koharu_layout.HALF = torch.float32
     model = KoharuLayout.from_pretrained(here, 'apexH1')
-    if whole:
-        model = model.float()
+    if model.device.type == 'cuda' and not torch.cuda.is_bf16_supported(including_emulation=False):
+        without_bf16(model)
     for line in sys.stdin:
         path = line.rstrip('\n')
         try:
-            with torch.inference_mode():
-                texts = page(model, Image.open(path).convert('RGB'))
+            texts = within_memory(model, Image.open(path).convert('RGB'))
             with open(path + '.masks', 'wb') as file:
                 for *_, own in texts:
                     file.write((own * np.uint8(255)).tobytes())
