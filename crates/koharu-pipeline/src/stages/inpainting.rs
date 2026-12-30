@@ -24,7 +24,7 @@ use koharu_scene::{
 use serde::{Deserialize, Serialize};
 use specta::Type;
 
-use super::{StageInput, StageProcessor, finish, generation};
+use super::{StageInput, StageProcessor, detection::text_helper, finish, generation};
 use crate::{InpaintingModel, ModelCell};
 
 const PRODUCER: &str = "dev.koharu.pipeline.inpainting";
@@ -558,6 +558,10 @@ fn inpaint_tiled(
     let mut output = image.to_rgb8();
     let mut pending_mask = mask.clone();
     fill_uniform_regions(&mut output, &mut pending_mask, text_mask, flat_fill_regions);
+    if text_helper::is_set() {
+        let regions = surroundings(&pending_mask);
+        fill_uniform_regions(&mut output, &mut pending_mask, text_mask, &regions);
+    }
     let (component_labels, tiles) = inpaint_tiles(&pending_mask);
     for tile in &tiles {
         let [left, top, right, bottom] = tile.crop;
@@ -582,6 +586,29 @@ fn inpaint_tiled(
         composite_generated(&mut output, &component_labels, tile, &generated);
     }
     Ok(DynamicImage::ImageRgb8(output))
+}
+
+/// The box around each part of the mask: text on a plain ground outside any balloon needs no model either.
+fn surroundings(mask: &GrayImage) -> Vec<FlatFillRegion> {
+    let (_, components) = mask_components(mask);
+    let margin = FLAT_FILL_EDGE_MARGIN as u32 + 4;
+    components
+        .into_iter()
+        .map(|component| {
+            let [left, top, right, bottom] = component.bounds;
+            let bounds = [
+                left.saturating_sub(margin),
+                top.saturating_sub(margin),
+                (right + margin).min(mask.width()),
+                (bottom + margin).min(mask.height()),
+            ];
+            let [left, top, right, bottom] = bounds.map(|side| side as f32);
+            FlatFillRegion {
+                bounds,
+                polygon: vec![(left, top), (right, top), (right, bottom), (left, bottom)],
+            }
+        })
+        .collect()
 }
 
 fn fill_uniform_regions(
@@ -893,6 +920,31 @@ fn composite_generated(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn text_on_a_plain_ground_is_filled_without_a_balloon() {
+        let plain = Rgb([250, 240, 230]);
+        let mut image = RgbImage::from_fn(120, 60, |x, y| {
+            if x < 60 {
+                plain
+            } else {
+                Rgb([(x * 37 % 256) as u8, (y * 91 % 256) as u8, 0])
+            }
+        });
+        let mut mask = GrayImage::new(120, 60);
+        for (x, y) in (25..35).flat_map(|x| (25..35).map(move |y| (x, y))) {
+            for x in [x, x + 60] {
+                image.put_pixel(x, y, Rgb([0, 0, 0]));
+                mask.put_pixel(x, y, Luma([255]));
+            }
+        }
+        let text_mask = mask.clone();
+        let regions = surroundings(&mask);
+        fill_uniform_regions(&mut image, &mut mask, &text_mask, &regions);
+        assert_eq!(*image.get_pixel(30, 30), plain);
+        assert_eq!(mask.get_pixel(30, 30)[0], 0);
+        assert_eq!(mask.get_pixel(90, 30)[0], 255, "art is left to the model");
+    }
 
     #[tokio::test]
     async fn transient_inpainting_mask_replaces_persistent_page_masks() {

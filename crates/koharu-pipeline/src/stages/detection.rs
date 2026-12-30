@@ -34,6 +34,9 @@ use specta::Type;
 use super::{StageInput, StageProcessor, finish, generation};
 use crate::{DetectionModel, ModelCell};
 
+pub(super) mod text_helper;
+use text_helper::TextHelper;
+
 const MODEL_ID: &str = "mayocream/koharu-layout-rfdetr-seg-2xl-1152";
 const MODEL_NAME: &str = "koharu-layout-rfdetr-seg-2xl";
 const PRODUCER: &str = "dev.koharu.pipeline.detection";
@@ -144,6 +147,7 @@ impl StageProcessor for Processor {
 struct Model {
     network: Arc<Mutex<KoharuLayoutRFDetrSeg2XL>>,
     thresholds: KoharuLayoutThresholds,
+    text_helper: Option<Arc<Mutex<TextHelper>>>,
 }
 
 impl Model {
@@ -157,6 +161,7 @@ impl Model {
         Ok(Self {
             network: Arc::new(Mutex::new(network)),
             thresholds,
+            text_helper: TextHelper::from_env()?.map(|helper| Arc::new(Mutex::new(helper))),
         })
     }
 
@@ -173,6 +178,7 @@ impl Model {
 
     async fn detect(&self, image: Arc<DynamicImage>) -> Result<KoharuLayoutDetections> {
         let network = self.network.clone();
+        let text_helper = self.text_helper.clone();
         let text_threshold = self.thresholds.text;
         let thresholds = KoharuLayoutThresholds {
             text: text_threshold.min(FAINT_TEXT_THRESHOLD),
@@ -183,7 +189,16 @@ impl Model {
                 .lock()
                 .map_err(|_| anyhow!("layout model lock is poisoned"))?;
             let mut output = network.inference_with_thresholds(&image, thresholds)?;
-            keep_large_faint_text(&mut output, text_threshold);
+            if let Some(helper) = text_helper {
+                let texts = helper
+                    .lock()
+                    .map_err(|_| anyhow!("text helper lock is poisoned"))?
+                    .read(&image)?;
+                output.detections.retain(|found| found.label != "text");
+                output.detections.extend(texts);
+            } else {
+                keep_large_faint_text(&mut output, text_threshold);
+            }
             Ok(output)
         })
         .await
@@ -341,7 +356,10 @@ async fn write_page(
     link_dialogue_regions(edit, &regions, generation)
         .context("failed to associate detected text with dialogue regions")?;
     for detection in &mut detections {
-        if detection.score < LOOSE_MASK_MAX_SCORE && is_large_text(detection, size.width) {
+        if detection.score < LOOSE_MASK_MAX_SCORE
+            && is_large_text(detection, size.width)
+            && !text_helper::is_set()
+        {
             let radius = (size.width as f32 * LOOSE_MASK_GROWTH)
                 .round()
                 .clamp(1.0, 255.0) as u8;
@@ -1501,7 +1519,8 @@ async fn write_mask(
     detections: &[KoharuLayoutDetection],
     size: ImageSize,
 ) -> Result<()> {
-    let mut mask = if size.width > 0 && size.height > 0 {
+    // The helper's masks follow the letters; closing them would redraw the art between.
+    let mut mask = if size.width > 0 && size.height > 0 && !text_helper::is_set() {
         let radius = ((size.width.max(size.height) as f32 / 1024.0) * 6.0)
             .round()
             .clamp(1.0, 255.0) as u8;
