@@ -37,7 +37,8 @@ SPACING = 0.12  # seconds between requests: the site refuses a key after 600 a m
 # the site answers 400 to these too, though the same request works a moment later
 PASSING = re.compile(r'D1_ERROR|connection|timed? ?out|overloaded|internal error', re.I)
 CORES = os.cpu_count() or 1
-MOST_LANES = min(6, CORES + 1)  # koharu copies side by side: each uses most of one CPU core and waits in between
+# koharu copies side by side: each uses most of one CPU core and waits in between
+MOST_LANES = int(os.environ.get('KOHARU_COPIES') or min(6, CORES + 1))
 WEBP_MAX_SIDE = 16383
 FONT = os.environ.get('WATERMARK_FONT', '/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf')
 
