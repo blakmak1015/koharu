@@ -48,6 +48,13 @@ const COLOR_CLUSTER_COUNT: usize = 4;
 const MIN_EXTREME_COLOR_PIXELS: u32 = 4;
 const MIN_MEASURED_STROKE_WIDTH: u8 = 2;
 const DIALOGUE_MASK_CONTAINMENT_THRESHOLD: f32 = 0.9;
+/// See [`keep_large_faint_text`].
+const FAINT_TEXT_THRESHOLD: f32 = 0.1;
+const FAINT_TEXT_MIN_SIDE: f32 = 0.08;
+const FAINT_TEXT_MAX_OVERLAP: f32 = 0.1;
+/// The detector outlines lettering it is this unsure of too tightly to erase it whole.
+const LOOSE_MASK_MAX_SCORE: f32 = 0.5;
+const LOOSE_MASK_GROWTH: f32 = 0.012;
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, Type)]
 #[serde(default)]
@@ -166,15 +173,65 @@ impl Model {
 
     async fn detect(&self, image: Arc<DynamicImage>) -> Result<KoharuLayoutDetections> {
         let network = self.network.clone();
-        let thresholds = self.thresholds;
+        let text_threshold = self.thresholds.text;
+        let thresholds = KoharuLayoutThresholds {
+            text: text_threshold.min(FAINT_TEXT_THRESHOLD),
+            ..self.thresholds
+        };
         tokio_rayon::spawn(move || {
             let network = network
                 .lock()
                 .map_err(|_| anyhow!("layout model lock is poisoned"))?;
-            network.inference_with_thresholds(&image, thresholds)
+            let mut output = network.inference_with_thresholds(&image, thresholds)?;
+            keep_large_faint_text(&mut output, text_threshold);
+            Ok(output)
         })
         .await
     }
+}
+
+/// Drops text below the threshold, except large lettering that nothing else explains.
+///
+/// The detector learned from manga, and manhwa narration set in huge type outside any
+/// balloon scores 0.1 to 0.26 where a balloon scores 0.9 (four pages of one chapter
+/// lost their text to this, 2026-12-29). A drawn sound effect that large is told apart
+/// by its own class: it scores higher as onomatopoeia than as text.
+fn keep_large_faint_text(output: &mut KoharuLayoutDetections, threshold: f32) {
+    let page_width = output.image_width;
+    let (mut faint, mut kept): (Vec<_>, Vec<_>) = output
+        .detections
+        .drain(..)
+        .partition(|detection| detection.label == "text" && detection.score <= threshold);
+    faint.retain(|text| {
+        is_large_text(text, page_width)
+            && !kept.iter().any(|other| {
+                matches!(other.label.as_str(), "text" | "onomatopoeia")
+                    && overlap(text.bbox, other.bbox) > FAINT_TEXT_MAX_OVERLAP
+            })
+    });
+    faint.sort_by(|left, right| right.score.total_cmp(&left.score));
+    for text in faint {
+        if !kept.iter().any(|other| {
+            other.label == "text" && overlap(text.bbox, other.bbox) > FAINT_TEXT_MAX_OVERLAP
+        }) {
+            kept.push(text);
+        }
+    }
+    output.detections = kept;
+}
+
+fn is_large_text(detection: &KoharuLayoutDetection, page_width: u32) -> bool {
+    let [left, top, right, bottom] = detection.bbox;
+    detection.label == "text"
+        && (right - left).min(bottom - top) >= page_width as f32 * FAINT_TEXT_MIN_SIDE
+}
+
+/// The shared area as a fraction of the smaller box.
+fn overlap(a: [f32; 4], b: [f32; 4]) -> f32 {
+    let width = (a[2].min(b[2]) - a[0].max(b[0])).max(0.0);
+    let height = (a[3].min(b[3]) - a[1].max(b[1])).max(0.0);
+    let area = |bounds: [f32; 4]| (bounds[2] - bounds[0]) * (bounds[3] - bounds[1]);
+    width * height / area(a).min(area(b)).max(1.0)
 }
 
 struct DetectedRegion<'a> {
@@ -283,6 +340,14 @@ async fn write_page(
         .context("failed to write detected regions")?;
     link_dialogue_regions(edit, &regions, generation)
         .context("failed to associate detected text with dialogue regions")?;
+    for detection in &mut detections {
+        if detection.score < LOOSE_MASK_MAX_SCORE && is_large_text(detection, size.width) {
+            let radius = (size.width as f32 * LOOSE_MASK_GROWTH)
+                .round()
+                .clamp(1.0, 255.0) as u8;
+            detection.mask = grown_mask(&detection.mask, radius, size);
+        }
+    }
     write_masks(input, edit, page, &detections, size)
         .await
         .context("failed to write detection masks")
@@ -1592,6 +1657,19 @@ fn closed_mask_for(
     output
 }
 
+fn grown_mask(mask: &KoharuLayoutMask, radius: u8, size: ImageSize) -> KoharuLayoutMask {
+    let [left, top, right, bottom] = expand_mask_bounds(mask, u32::from(radius), size);
+    let mut local = GrayImage::new(right - left, bottom - top);
+    stamp_mask(&mut local, mask, left, top);
+    KoharuLayoutMask {
+        x: left,
+        y: top,
+        width: right - left,
+        height: bottom - top,
+        pixels: dilate(&local, Norm::L2, radius).into_raw(),
+    }
+}
+
 fn valid_mask(mask: &KoharuLayoutMask) -> bool {
     mask.width
         .checked_mul(mask.height)
@@ -1900,7 +1978,9 @@ mod tests {
         distance_transform::Norm,
         morphology::{close, dilate},
     };
-    use koharu_ml::koharu_layout_rfdetr_seg_2xl::{KoharuLayoutDetection, KoharuLayoutMask};
+    use koharu_ml::koharu_layout_rfdetr_seg_2xl::{
+        KoharuLayoutDetection, KoharuLayoutDetections, KoharuLayoutMask,
+    };
     use koharu_scene::{
         At, BubbleRegion, FitsTo, FlowsIn, Geometry, Inside, Origin, PageDraft, Session,
         TextLayout, TextLayoutKind, TextRegion, Typography, WritingMode,
@@ -1909,9 +1989,10 @@ mod tests {
     use super::{
         DIALOGUE_MASK_CONTAINMENT_THRESHOLD, DetectedRegion, DetectedText, DetectionModel,
         ImageSize, KoharuLayoutRFDetrSeg2XLConfig, MaskPixel, PageRegions, Processor, RegionOutput,
-        StageInput, StageProcessor, closed_mask_for, color_palette, generation, infer_typography,
-        layout_order, link_dialogue_regions, mask_containment, mask_for, mask_geometry,
-        non_maximum_suppression, normalize_text_color, write_region,
+        StageInput, StageProcessor, closed_mask_for, color_palette, generation, grown_mask,
+        infer_typography, keep_large_faint_text, layout_order, link_dialogue_regions,
+        mask_containment, mask_for, mask_geometry, non_maximum_suppression, normalize_text_color,
+        write_region,
     };
 
     #[test]
@@ -2351,6 +2432,68 @@ mod tests {
                 .iter()
                 .any(|detection| detection.label == "bubble")
         );
+    }
+
+    #[test]
+    fn large_faint_text_is_kept_unless_it_is_a_sound_effect() {
+        let detection = |label: &str, score: f32, bbox: [f32; 4]| KoharuLayoutDetection {
+            label_id: 0,
+            label: label.to_owned(),
+            score,
+            bbox,
+            area: 0,
+            mask: KoharuLayoutMask {
+                x: 0,
+                y: 0,
+                width: 0,
+                height: 0,
+                pixels: Vec::new(),
+            },
+        };
+        let mut output = KoharuLayoutDetections {
+            image_width: 690,
+            image_height: 2000,
+            detections: vec![
+                detection("text", 0.9, [100.0, 50.0, 500.0, 200.0]),
+                detection("text", 0.2, [100.0, 50.0, 300.0, 200.0]), // part of the one above
+                detection("text", 0.24, [74.0, 745.0, 609.0, 1085.0]), // narration
+                detection("text", 0.14, [137.0, 746.0, 553.0, 885.0]), // one line of it
+                detection("text", 0.15, [20.0, 1200.0, 200.0, 1230.0]), // small
+                detection("onomatopoeia", 0.6, [100.0, 1400.0, 400.0, 1700.0]),
+                detection("text", 0.2, [100.0, 1400.0, 400.0, 1700.0]), // the same, as text
+            ],
+        };
+
+        keep_large_faint_text(&mut output, 0.25);
+
+        let mut texts = output
+            .detections
+            .iter()
+            .filter(|kept| kept.label == "text")
+            .map(|kept| kept.score)
+            .collect::<Vec<_>>();
+        texts.sort_by(f32::total_cmp);
+        assert_eq!(texts, [0.24, 0.9]);
+        assert_eq!(output.detections.len(), 3);
+    }
+
+    #[test]
+    fn a_grown_mask_stays_on_the_page() {
+        let mask = KoharuLayoutMask {
+            x: 1,
+            y: 5,
+            width: 1,
+            height: 1,
+            pixels: vec![255],
+        };
+        let size = ImageSize {
+            width: 10,
+            height: 10,
+        };
+        let grown = grown_mask(&mask, 2, size);
+        assert_eq!((grown.x, grown.y, grown.width, grown.height), (0, 3, 4, 5));
+        // the row through the middle reaches two pixels to the right
+        assert_eq!(grown.pixels[8..12], [255; 4]);
     }
 
     #[test]

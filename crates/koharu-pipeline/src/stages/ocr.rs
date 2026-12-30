@@ -142,26 +142,29 @@ impl Model {
 
         let results = match self {
             Self::Manga(model) => {
-                infer_text(model.clone(), targets, |model, image| {
-                    model.inference(image)
+                infer_text(model.clone(), targets, |model, images| {
+                    images.iter().map(|image| model.inference(image)).collect()
                 })
                 .await?
             }
             Self::Baberu(model) => {
-                infer_text(model.clone(), targets, |model, image| {
-                    model.inference(image)
+                infer_text(model.clone(), targets, |model, images| {
+                    images.iter().map(|image| model.inference(image)).collect()
                 })
                 .await?
             }
             Self::Hayai(model) => {
-                infer_text(model.clone(), targets, |model, image| {
-                    model.inference(image)
+                infer_text(model.clone(), targets, |model, images| {
+                    model.inference_batch(images)
                 })
                 .await?
             }
             Self::Paddle(model) => {
-                infer_text(model.clone(), targets, |model, image| {
-                    Ok(model.inference(image, PaddleOCRVLTask::Ocr)?.text)
+                infer_text(model.clone(), targets, |model, images| {
+                    images
+                        .iter()
+                        .map(|image| Ok(model.inference(image, PaddleOCRVLTask::Ocr)?.text))
+                        .collect()
                 })
                 .await?
             }
@@ -231,32 +234,37 @@ struct OcrResult {
     text: String,
 }
 
+/// `inference` gets every image of the page at once, so a model that can may
+/// read them together.
 async fn infer_text<M: Send + 'static>(
     model: Arc<Mutex<M>>,
-    targets: Vec<OcrTarget>,
-    inference: impl Fn(&M, &DynamicImage) -> Result<String> + Send + Sync + 'static,
+    mut targets: Vec<OcrTarget>,
+    inference: impl Fn(&M, &[DynamicImage]) -> Result<Vec<String>> + Send + 'static,
 ) -> Result<Vec<OcrResult>> {
     tokio_rayon::spawn(move || {
+        let counts = targets
+            .iter()
+            .map(|target| target.images.len())
+            .collect::<Vec<_>>();
+        let images = targets
+            .iter_mut()
+            .flat_map(|target| target.images.drain(..))
+            .collect::<Vec<_>>();
         let model = model
             .lock()
             .map_err(|_| anyhow!("OCR model lock is poisoned"))?;
-        targets
+        let mut texts = inference(&model, &images)?.into_iter();
+        Ok(targets
             .into_iter()
-            .map(|target| {
-                let text = target
-                    .images
-                    .iter()
-                    .map(|image| inference(&model, image))
-                    .collect::<Result<String>>()?;
-                Ok(OcrResult {
-                    content: target.content,
-                    region: target.region,
-                    geometry: target.geometry,
-                    previous: target.previous,
-                    text: normalize_ocr_text(text),
-                })
+            .zip(counts)
+            .map(|(target, count)| OcrResult {
+                content: target.content,
+                region: target.region,
+                geometry: target.geometry,
+                previous: target.previous,
+                text: normalize_ocr_text(texts.by_ref().take(count).collect()),
             })
-            .collect()
+            .collect())
     })
     .await
 }

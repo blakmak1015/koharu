@@ -1,0 +1,43 @@
+# Builds `colab_ocr` for ops/colab/koharu_colab_ocr.ipynb, so Colab only downloads it.
+# The release is named after the commit; the notebook pins that name and the file's checksum.
+name: Colab OCR
+
+on:
+  push:
+    branches: ['claude/project-thread-37bujc']
+    paths: ['.github/workflows/colab-ocr.yml', 'crates/**', 'Cargo.lock']
+
+permissions:
+  contents: write
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    # an older glibc than Colab's, so the file runs there
+    container: ubuntu:22.04
+    timeout-minutes: 120
+    steps:
+      - run: |
+          apt-get -qq update
+          apt-get -qq install -y build-essential git curl ca-certificates gh libclang-dev clang cmake pkg-config \
+            libfontconfig1-dev libdbus-1-dev libssl-dev
+          curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - uses: actions/checkout@v7
+      # CUDA 13 minor versions are interchangeable; Colab's driver can be older than koharu asks for
+      - run: |
+          sed -i 's/MIN_DRIVER_VERSION: c_int = 13030/MIN_DRIVER_VERSION: c_int = 13000/' crates/koharu-runtime/src/hardware/cuda.rs
+          grep -q 'MIN_DRIVER_VERSION: c_int = 13000' crates/koharu-runtime/src/hardware/cuda.rs
+      - run: cargo build --release -p koharu-pipeline --bin colab_ocr
+      - run: |
+          cd target/release
+          if ldd colab_ocr | grep 'not found'; then exit 1; fi
+          sha256sum colab_ocr | tee colab_ocr.sha256
+          gh release create "colab-ocr-${GITHUB_SHA::12}" colab_ocr colab_ocr.sha256 --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --prerelease --title "Colab OCR ${GITHUB_SHA::12}" --notes 'Built from this commit for ops/colab/koharu_colab_ocr.ipynb. Not the koharu app.'
+        env:
+          GH_TOKEN: ${{ github.token }}
