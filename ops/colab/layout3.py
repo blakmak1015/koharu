@@ -23,7 +23,7 @@ TALL = 2.0  # a page taller than this many widths is read in parts: whole, it sh
 SHARED = 0.4  # widths two parts share, so that a text cut by one is whole in the other
 BIG = 0.15  # widths the short side of a sound effect takes to be art, even where it also reads as text
 PLAIN = 12  # roughness of a ground without art
-MEMORY = 4.5e9  # bytes of GPU memory for a page, weights included; more only for a page that needs it
+MEMORY = 8e9  # bytes of GPU memory for a page, weights included; more only for a page that needs it
 GROW = 2  # pixels the ink grows by on a page 700 wide: letters fade out past their edge
 
 
@@ -261,7 +261,7 @@ def within_memory(model, image):
         except torch.cuda.OutOfMemoryError:
             if share == 1.0:
                 raise
-            print('Layout 3: หน้านี้ต้องใช้หน่วยความจำเกินที่ตั้งไว้', file=sys.stderr, flush=True)
+            print('\n  หน้านี้ใช้หน่วยความจำมาก กำลังอ่านซ้ำให้เอง (ไม่ใช่หน้าเสีย)', file=sys.stderr, flush=True)
         torch.cuda.empty_cache()
 
 
