@@ -13,7 +13,7 @@ import sys
 import numpy as np
 import torch
 import torch.nn.functional as F
-from PIL import Image, ImageFilter
+from PIL import Image
 from scipy import ndimage
 
 import koharu_layout
@@ -23,7 +23,7 @@ TALL = 2.0  # a page taller than this many widths is read in parts: whole, it sh
 SHARED = 0.4  # widths two parts share, so that a text cut by one is whole in the other
 BIG = 0.15  # widths the short side of a sound effect takes to be art, even where it also reads as text
 PLAIN = 12  # roughness of a ground without art
-MEMORY = 8e9  # bytes of GPU memory for a page, weights included; more only for a page that needs it
+MEMORY = 4.5e9  # bytes of GPU memory for a page, weights included, so that two copies fit a T4; more only when needed
 GROW = 2  # pixels the ink grows by on a page 700 wide: letters fade out past their edge
 
 
@@ -118,7 +118,9 @@ def around(box, reach, size):
 
 
 def spread(ink, by):
-    return np.asarray(Image.fromarray(ink).convert('L').filter(ImageFilter.MaxFilter(2 * by + 1))) > 0
+    for axis in 0, 1:
+        ink = ndimage.maximum_filter1d(ink.view(np.uint8), 2 * by + 1, axis, mode='nearest').view(bool)
+    return ink
 
 
 def strays(rgb, ground, mask, grow):
@@ -139,10 +141,9 @@ def is_logo(rgb, box, ink):
         return False
     x0, y0, x1, y1 = box.astype(int)
     ink, colours = ink[y0:y1, x0:x1], rgb[y0:y1, x0:x1].astype(int)
-    mask = Image.fromarray(ink).convert('L')
-    inner = np.asarray(mask.filter(ImageFilter.MinFilter(3))) > 0
+    inner = ~spread(~ink, 1)
     core = colours[inner]
-    ground = colours[(np.asarray(mask.filter(ImageFilter.MaxFilter(9))) > 0) & ~ink]
+    ground = colours[spread(ink, 4) & ~ink]
     if len(core) < 30 or not len(ground):
         return False
     stroke = 2 * ink.sum() / max(1, (ink & ~inner).sum()) / rgb.shape[1]
@@ -160,6 +161,8 @@ def glow(colours, ink, step):
     """Pixels past the ink that a glow or a coloured outline of the letters takes up on a ground without art: there the
     page nears the ground's colour step by step. The edge of a balloon does not look so."""
     far = ndimage.distance_transform_edt(~ink)
+    near = (far > 0) & (far <= 14 * step)
+    far, colours = far[near], colours[near]
     rings = [colours[(far > n * step) & (far <= (n + 1) * step)] for n in range(14)]
     if not all(len(ring) for ring in rings):
         return 0
@@ -233,6 +236,28 @@ def without_bf16(model):
 
     whole(model.vit)
     whole(model.close)
+    see = model.vit.forward
+    works = [work for layer in model.vit.layer for work in (layer.attention, layer.mlp)]
+    for work in works:  # the sums between them overflow fp16, their own numbers do not
+        work.half()
+
+        def forward(x, *rope, own=work.forward):
+            kind = next(work.parameters()).dtype
+            return own(x.to(kind), *(tuple(part.to(kind) for part in pair) for pair in rope)).float()
+        work.forward = forward
+
+    def vit(page):
+        found = see(page)
+        if all(level.isfinite().all() for level in found[0]):
+            return found
+        for work in works:
+            work.float()
+        try:
+            return see(page)
+        finally:
+            for work in works:
+                work.half()
+    model.vit.forward = vit
     draw = model.ink.forward
 
     def ink(page, maps, vit):
@@ -257,7 +282,10 @@ def within_memory(model, image):
         torch.cuda.set_per_process_memory_fraction(share)
         try:
             with torch.inference_mode():
-                return page(model, image)
+                texts = page(model, image)
+            if share == 1.0:  # the other copy needs what this page took
+                torch.cuda.empty_cache()
+            return texts
         except torch.cuda.OutOfMemoryError:
             if share == 1.0:
                 raise

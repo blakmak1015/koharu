@@ -236,8 +236,12 @@ def free_memory():
 
 
 def peak_memory(pid):
+    """MB, with the programs it started (Layout 3 is one)."""
     with open(f'/proc/{pid}/status') as file:
-        return next((int(line.split()[1]) for line in file if line.startswith('VmHWM')), 0) // 1024
+        own = next((int(line.split()[1]) for line in file if line.startswith('VmHWM')), 0) // 1024
+    with open(f'/proc/{pid}/task/{pid}/children') as file:
+        children = file.read().split()
+    return own + sum(peak_memory(child) for child in children)
 
 
 class Lanes:
@@ -299,7 +303,7 @@ class Lanes:
             if not use:
                 return False
             _, used, total = use
-            needed = used / len(self.running) * 1.2
+            needed = used / len(self.running) * (1.05 if os.environ.get('KOHARU_COPIES') else 1.2)  # Layout 3 keeps to a limit
             own = max(peak_memory(copy.process.pid) for copy in self.running) * 1.2
             self.opening = total - used > needed and free_memory() > own
             if self.opening:
