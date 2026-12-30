@@ -113,6 +113,10 @@ def roughness(ground):
     return np.abs(ground - np.median(ground, 0)).max(1).mean() if len(ground) else 0
 
 
+def around(box, reach, size):
+    return (*(np.floor(box[:2]).astype(int) - reach).clip(0), *np.minimum(np.ceil(box[2:]).astype(int) + reach, size))
+
+
 def spread(ink, by):
     return np.asarray(Image.fromarray(ink).convert('L').filter(ImageFilter.MaxFilter(2 * by + 1))) > 0
 
@@ -152,6 +156,23 @@ def is_logo(rgb, box, ink):
     return tones >= 3 and (stroke >= 0.013 and rough >= 27 or stroke >= 0.0145 and colour >= 120)
 
 
+def glow(colours, ink, step):
+    """Pixels past the ink that a glow or a coloured outline of the letters takes up on a ground without art: there the
+    page nears the ground's colour step by step. The edge of a balloon does not look so."""
+    far = ndimage.distance_transform_edt(~ink)
+    rings = [colours[(far > n * step) & (far <= (n + 1) * step)] for n in range(14)]
+    if not all(len(ring) for ring in rings):
+        return 0
+    ground = np.concatenate(rings[12:])
+    if roughness(ground) >= 2 * PLAIN:
+        return 0
+    ground = np.median(ground, 0)
+    off = [np.abs(np.median(ring, 0) - ground).max() for ring in rings]
+    end = next(n for n, more in enumerate([*off, 0]) if more < 3)
+    falls = all(after <= before + 2 for before, after in zip(off[:end], off[1:end]))
+    return end * step if off[0] >= 30 and falls else 0
+
+
 def page(model, image):
     """The texts to translate: [box, score, ink]. Sound effects and title logos stay on the page as they are."""
     pieces, ink, covered = lettering(model, image)
@@ -167,9 +188,13 @@ def page(model, image):
         both = any(kind == EFFECT and shared(box, other) > 0.8 and area(other) <= 1.2 * area(box) for other, kind, _ in pieces)
         if not small and any(kind == EFFECT and alike(box, other) > 0.5 for other, kind, _ in pieces):
             continue
-        reach = 8 * grow
-        x0, y0 = (np.floor(box[:2]).astype(int) - reach).clip(0)
-        x1, y1 = np.minimum(np.ceil(box[2:]).astype(int) + reach, image.size)
+        reach, lit = 8 * grow, 0
+        x0, y0, x1, y1 = around(box, 20 * grow, image.size)
+        if ink[y0:y1, x0:x1].any():
+            lit = glow(rgb[y0:y1, x0:x1].astype(int), ink[y0:y1, x0:x1], grow)
+        if lit > 2 * grow:
+            reach = 20 * grow
+        x0, y0, x1, y1 = around(box, reach, image.size)
         own, over = ink[y0:y1, x0:x1].copy(), covered[y0:y1, x0:x1]
         edge = reach - grow - 2  # letters of the next text are its own
         inside = np.zeros_like(own)
@@ -179,10 +204,10 @@ def page(model, image):
             own &= ~over
         if not own.any():
             continue
-        mask = spread(own, grow)
+        mask = spread(own, max(grow, lit))
         ground = rgb[y0:y1, x0:x1].astype(int)[spread(mask, 2) & ~mask]
         if roughness(ground) < PLAIN:  # nothing to save between the letters, and faint ends of strokes to lose
-            mask = ~spread(~spread(own, 5 * grow), 2 * grow) | strays(rgb[y0:y1, x0:x1], ground, mask, grow)
+            mask = mask | ~spread(~spread(own, 5 * grow), 2 * grow) | strays(rgb[y0:y1, x0:x1], ground, mask, grow)
         if not (small and both):
             mask &= ~over
         texts.append((box, score, (x0, y0), mask))
